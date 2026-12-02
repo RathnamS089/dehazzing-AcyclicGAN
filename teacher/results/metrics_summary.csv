@@ -1,0 +1,8 @@
+subset,n,psnr_hazy,psnr_dehazed,ssim_hazy,ssim_dehazed
+i-haze,5,16.58,18.43,0.7768,0.8619
+o-haze,5,14.30,20.71,0.6216,0.8306
+synth-road,60,8.53,23.36,0.4637,0.7541
+ALL (i-haze+o-haze),10,,19.57,,0.8463
+
+iddaw_fog_val,n,robust_dcp_in,robust_dcp_out,haze_reduction_%,contrast_in,contrast_out,speck_in_%,speck_out_%,mean_pixel_change,cast_%,invented_texture_e-3,lum_ratio,clip_out_%,keep_p50,keep_gt099_%
+,154,0.5026,0.5018,0.1,0.3154,0.3123,0.320,0.276,0.006122,0.275,0.044,0.9977,26.300,0.6806,0.00

@@ -1,0 +1,554 @@
+--- build_nb_v6.py	2026-12-01 12:21:32
++++ build_nb.py	2026-12-01 12:36:55
+@@ -14,6 +14,16 @@
+ md(r"""
+ # Dehaze-AGGAN: attention-guided CycleGAN dehazing (IDD-AW FOG + I-HAZE / O-HAZE)
+ 
++**Phase 3 (this version): synthetic road fog.** Runs 1-5 never had a foggy road *paired* with the same road clear, so on
++IDD-AW the model either gamed the unpaired losses (dots, tints, invented skylines) or copied the input (run 5: 0.7 % haze
++reduction). Phase 3 makes those pairs: every clear road image gets a depth map (Depth-Anything-V2-Small), and fog is added
++physically, `I = J·t + A·(1−t)` with `t = exp(−β·depth)`, using fog colours `A` measured on real IDD-AW fog. The generator
++is trained with L1 on these pairs (plus I/O-HAZE pairs), the GAN is kept weak. It starts from run 5's **epoch-103**
++generator and runs a new 40-epoch schedule (~7 h on a T4).
++
++**Before running phase 3:** *Settings → Internet* **On** (downloads the depth model, ~100 MB), and *Add Input → Notebook
++Output →* the **run-5 version** of this notebook (it contains `checkpoints/best.pt` / `G_best.pt` from epoch 103).
++
+ **Kaggle setup (do this once):**
+ 1. *Settings → Accelerator*: **GPU T4 x1** (or P100). *Settings → Internet*: **On** (only needed for the optional YOLO / NIQE cells).
+ 2. *Add Input*: `asmitchatterjee/idd-aw-raw`, your `rathnams/i-hazeando-hazemerged`, and **`mitanshuchakrawarty/new-idd-dataset`** (clear Indian road images; its `image_archive` folder is found automatically).
+@@ -62,11 +72,12 @@
+     # model
+     ngf=64, n_blocks=9, n_masks=10, ndf=64,
+     # optimisation
+-    total_epochs=150,
+-    decay_start_epoch=75,     # constant LR for 75 epochs, then linear decay to 0 (CycleGAN schedule)
+-    steps_per_epoch=360,      # 400 in sessions 1-2; 360 so the 73-epoch phase-2 rerun fits one 11.3 h session
++    # Phase 3 = a NEW schedule (epochs 1..40), initialised from run 5's epoch-103 generator (init_from_epoch)
++    total_epochs=40,
++    decay_start_epoch=20,     # constant LR for 20 epochs, then linear decay to 0
++    steps_per_epoch=300,      # ~10 min/epoch on a T4 with the extra synthetic batch -> 40 epochs ~7 h
+     batch_size=None,          # None = auto (4 on >=14 GB GPUs, else 2)
+-    lr=2e-4, beta1=0.5,
++    lr=1e-4, beta1=0.5,       # fine-tuning a trained model: half the from-scratch LR
+     lambda_cycle=10.0,
+     lambda_identity=1.0,      # was 5.0 in session 1: it rewarded copying the input on road scenes
+     lambda_paired=10.0,       # supervised L1 on I-HAZE/O-HAZE train pairs (0 = pure unpaired CycleGAN)
+@@ -74,7 +85,7 @@
+     # Haze loss v2. Session 2's loss used the patch MINIMUM, which the model gamed by planting one dark (magenta)
+     # pixel per 15x15 patch. v2 uses the patch AVERAGE of the per-pixel RGB minimum: only darkening most pixels
+     # (= removing the grey airlight) lowers it, a few dots barely move it.
+-    lambda_dcp=0.5,           # was 1.0: run 4 showed it drives invented content into foggy sky (see lambda_struct)
++    lambda_dcp=0.0,           # phase 3: off. Synthetic pairs give a real target; the dark-channel loss was gamed / ignored
+     dcp_sky_threshold=0.85,   # was 0.92: pinkish fog-sky sat just under 0.92 and got "dehazed" into a yellow band
+     lambda_speck=10.0,        # penalty on isolated pixels darker than their 3x3 neighbourhood median
+     # Keep penalty v2 (logit margin). In run 3 the copy-input slot was saturated at 1.0000 on every IDD-AW pixel,
+@@ -88,7 +99,7 @@
+     # grey (0.7,0.7,0.7) -> magenta (0.7,0.1,0.7) would score as "86% haze removed". Haze removal with a grey
+     # airlight only scales a pixel's existing chroma (J - A = (I - A)/t), so chroma that points in a NEW direction
+     # (e.g. magenta on a grey road) is penalised. Measured on 8x8 patches, above a small tolerance.
+-    lambda_cast=10.0,
++    lambda_cast=3.0,          # was 10: removing a pink fog tint is real dehazing; keep only a light anti-tint guard
+     cast_tol=0.02,
+     # Structure loss (run 4: fake skylines / buildings / checkerboard drawn into empty foggy sky). With a smooth
+     # transmission t, a dehazed image is LOCALLY an affine map of the hazy one (J = I/t - A(1-t)/t), so in each 7x7
+@@ -97,13 +108,26 @@
+     # (fake skylines, checkerboard) 3-6.5e-3. Tolerance sits above the good ones.
+     lambda_struct=100.0,
+     struct_tol=5e-4,
+-    score_haze_weight=0.05,   # best checkpoint = val PSNR + min(0.05 * robust IDD-AW haze reduction %, score_haze_cap)
++    score_haze_weight=0.05,   # runs 4-5 only (haze bonus); NOT used in phase 3, see the score in section 6
+     score_haze_cap=1.0,       # haze can add at most +1.0 to the score, so it can't hide a >1 dB PSNR loss
+                               # (G_best_psnr.pt is also kept: best pure val PSNR)
+     # Resume: pick the checkpoint whose epoch == resume_expect_epoch and FAIL LOUDLY if there is none.
+     # 77 = this rerun of phase 2 from upload_checkpoints. NEXT session: set it to the epoch this run printed at
+     # the end ("Done: epoch N"), or None to take the newest checkpoint found (then check the RESUMED line).
+-    resume_expect_epoch=77,
++    resume_expect_epoch=None,
++    # ---- phase 3: synthetic road fog ----
++    phase_tag="synthfog-v1",  # only checkpoints saved by THIS phase are resumed; older ones are used for init only
++    init_from_epoch=103,      # first phase-3 session: load the attached checkpoint (best.pt / G_best.pt) of this epoch
++    lambda_synth=10.0,        # L1 on synthetic foggy-road -> clear-road pairs (the main dehazing signal now)
++    lambda_gan=0.2,           # adversarial weight (was 1.0): only nudges realism on real IDD-AW fog
++    synth_beta=(0.6, 3.0),    # fog density range: t = exp(-beta * depth^gamma), depth in [0, 1] (1 = sky / far)
++    synth_tmin=0.05,          # densest fog still lets 5 % of the scene through
++    synth_A_jitter=0.03,      # per-channel jitter on the sampled fog colour
++    synth_noise=0.02,         # max sensor-noise std added after fogging
++    synth_blur_p=0.5,         # probability of a light blur (forward scattering)
++    synth_holdout=100,        # clear road images never trained on: 40 = synthetic val (model selection), 60 = test
++    synth_val_n=40,
++    depth_model="depth-anything/Depth-Anything-V2-Small-hf",   # None = simple horizon prior (no download)
+     # Diagnostic window: stop training early (and still run the final eval) if, for diag_epochs epochs in a row,
+     # IDD-AW outputs are unchanged (mean change < stuck_change) or show a colour cast / heavy darkening.
+     auto_stop=True,
+@@ -126,6 +150,8 @@
+                total_epochs=int(os.environ.get("DEHAZE_SMOKE_EPOCHS", 3)),
+                TRAIN_TIME_LIMIT_HOURS=float(os.environ.get("DEHAZE_SMOKE_LIMIT_H", 11)),
+                resume_expect_epoch=(int(os.environ["DEHAZE_EXPECT"]) if os.environ.get("DEHAZE_EXPECT") else None),
++               init_from_epoch=(int(os.environ["DEHAZE_INIT"]) if os.environ.get("DEHAZE_INIT") else None),
++               depth_model=os.environ.get("DEHAZE_DEPTH_MODEL") or None, synth_holdout=3, synth_val_n=1,
+                stuck_change=float(os.environ.get("DEHAZE_STUCK", 0.003)))
+ 
+ print(json.dumps(CFG, indent=1))
+@@ -372,7 +398,168 @@
+ ''')
+ 
+ # ----------------------------------------------------------------------------
++md(r"""
++## 2b. Synthetic road fog (phase 3)
++
++1. **Depth** for every clear road image (Depth-Anything-V2-Small, cached; falls back to a horizon prior without Internet).
++2. **Fog colour** `A`: measured on real IDD-AW fog images (mean colour of the 0.1 % haziest pixels), so the pinkish/grey tint matches.
++3. **Fog**: `I = J·t + A·(1−t)` in linear light, `t = exp(−β·depth^γ)` with random β, γ, slightly patchy density, light blur and noise.
++4. 100 clear road images are held out: 40 make a fixed synthetic **val** set (model selection), 60 a synthetic **test** set.
++""")
++
+ code(r'''
++import torchvision.transforms.functional as TF
++
++_asp = ROAD_ASPECT if CFG["unsquash_square_clear"] else None
++ROAD_CACHED = sorted({cached(p, CFG["unpaired_cache_short"], aspect=_asp) for p in ROAD_CLEAR})
++_rr = random.Random(7)
++SYN_HOLDOUT = _rr.sample(ROAD_CACHED, min(CFG["synth_holdout"], len(ROAD_CACHED) // 4))
++_hold = set(SYN_HOLDOUT)
++SYN_TRAIN = [p for p in ROAD_CACHED if p not in _hold]
++B_CACHED = [p for p in B_CACHED if p not in _hold]          # held-out roads are never seen, not even unpaired
++print(f"synthetic fog: {len(SYN_TRAIN)} training roads, {len(SYN_HOLDOUT)} held out")
++
++def depth_path(p):
++    return CACHE_DIR / f"{Path(p).stem}_depth.png"
++
++def _horizon_depth(w, h):
++    y = np.linspace(0, 1, h)[:, None]                          # 0 = top
++    d = np.clip(1 - (y - 0.35) / 0.65, 0, 1)                   # top 35 % = far, bottom = near
++    return np.repeat(d, w, axis=1)
++
++def compute_depths(paths):
++    todo = [p for p in paths if not depth_path(p).exists()]
++    if not todo:
++        return "cached"
++    if CFG["depth_model"]:
++        try:
++            from transformers import AutoModelForDepthEstimation
++            dm = AutoModelForDepthEstimation.from_pretrained(CFG["depth_model"]).to(device).eval()
++            dt = torch.float16 if device.type == "cuda" else torch.float32
++            dm = dm.to(dt)
++            mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
++            t0 = time.time()
++            for i in range(0, len(todo), 16):
++                chunk = todo[i:i + 16]
++                ims = [Image.open(p).convert("RGB") for p in chunk]
++                x = torch.stack([TF.normalize(TF.to_tensor(im.resize((588, 336), Image.BICUBIC)), mean, std) for im in ims])
++                with torch.no_grad():
++                    disp = dm(pixel_values=x.to(device, dt)).predicted_depth.float()      # relative INVERSE depth
++                for p, im, d in zip(chunk, ims, disp):
++                    d = F.interpolate(d[None, None], size=(im.height, im.width), mode="bilinear", align_corners=False)[0, 0]
++                    q = torch.quantile(d.flatten()[::7], torch.tensor([0.02, 0.98], device=d.device))
++                    rel = 1 - ((d - q[0]) / (q[1] - q[0] + 1e-6)).clamp(0, 1)            # 1 = far / sky
++                    Image.fromarray((rel.cpu().numpy() * 255).round().astype(np.uint8)).save(depth_path(p))
++                if i == 0:
++                    print(f"  depth: first batch {time.time() - t0:.1f}s, {len(todo)} images to do")
++            del dm
++            if device.type == "cuda":
++                torch.cuda.empty_cache()
++            return CFG["depth_model"]
++        except Exception as e:
++            print(f"  depth model failed ({type(e).__name__}: {str(e)[:200]}) -> horizon prior. Is Internet on?")
++    for p in todo:
++        w, h = Image.open(p).size
++        Image.fromarray((_horizon_depth(w, h) * 255).round().astype(np.uint8)).save(depth_path(p))
++    return "horizon prior (WEAK: turn Internet on for real depth)"
++
++t0 = time.time()
++DEPTH_SOURCE = compute_depths(ROAD_CACHED)
++print(f"depth maps: {DEPTH_SOURCE}  ({time.time() - t0:.0f}s)")
++# sanity check: the top of a road photo (sky) must be FARTHER than the bottom (road in front of the car)
++_tb = []
++for p in random.Random(3).sample(ROAD_CACHED, min(50, len(ROAD_CACHED))):
++    d = np.asarray(Image.open(depth_path(p)), dtype=np.float32) / 255
++    k = max(1, d.shape[0] // 5)
++    _tb.append(d[:k].mean() - d[-k:].mean())
++DEPTH_FLIP = bool(np.mean(_tb) < 0)
++print(f"depth check: top-minus-bottom = {np.mean(_tb):+.3f}" + ("  -> INVERTED, flipping" if DEPTH_FLIP else "  (ok: sky is far)"))
++
++# ---- fog colour from real IDD-AW fog (He et al.: mean colour of the 0.1 % pixels with the highest dark channel) ----
++_idd_cached = A_CACHED[:len(IDD_TRAIN)]
++_al = []
++for p in random.Random(5).sample(_idd_cached, min(300, len(_idd_cached))):
++    x = TF.to_tensor(Image.open(p).convert("RGB").resize((160, 120), Image.BILINEAR))[None]
++    dc = dark_channel_map(x).flatten()
++    idx = dc.topk(max(1, dc.numel() // 1000)).indices
++    _al.append(x.flatten(2)[0][:, idx].mean(1).numpy())
++AIRLIGHTS = torch.tensor(np.array(_al) if _al else np.array([[0.8, 0.8, 0.8]]), dtype=torch.float32)
++print(f"fog colours from {len(_al)} IDD-AW images: mean RGB {AIRLIGHTS.mean(0).numpy().round(3)}, "
++      f"min {AIRLIGHTS.min(0).values.numpy().round(3)}, max {AIRLIGHTS.max(0).values.numpy().round(3)}")
++
++def add_fog(J01, D, gen=None):
++    # J01 (N,3,H,W) clear in [0,1]; D (N,1,H,W) relative depth in [0,1] (1 = far). Returns foggy I in [0,1].
++    N, dev = J01.shape[0], J01.device
++    def r(lo, hi, *shape):
++        return torch.rand(*(shape or (N, 1, 1, 1)), generator=gen, device="cpu").to(dev) * (hi - lo) + lo
++    if DEPTH_FLIP:
++        D = 1 - D
++    beta, gamma = r(*CFG["synth_beta"]), r(0.7, 1.5)
++    patch = F.interpolate(torch.randn(N, 1, 4, 4, generator=gen).to(dev), size=J01.shape[-2:], mode="bicubic",
++                          align_corners=False)
++    t = torch.exp(-beta * (1 + 0.15 * patch).clamp(0.6, 1.4) * D.clamp(0, 1) ** gamma).clamp(min=CFG["synth_tmin"])
++    idx = torch.randint(len(AIRLIGHTS), (N,), generator=gen)
++    A = AIRLIGHTS[idx].view(N, 3, 1, 1).to(dev) * r(0.92, 1.05) + r(-1, 1, N, 3, 1, 1) * CFG["synth_A_jitter"]
++    A = A.clamp(0.35, 1.0)
++    I = (J01.clamp(0, 1) ** 2.2 * t + A ** 2.2 * (1 - t)).clamp(min=1e-6) ** (1 / 2.2)   # Koschmieder in linear light
++    if float(r(0, 1, 1)) < CFG["synth_blur_p"]:
++        s = float(r(0.4, 1.2, 1))
++        I = TF.gaussian_blur(I, [5, 5], [s, s])
++    I = I + torch.randn(I.shape, generator=gen).to(dev) * r(0, CFG["synth_noise"])
++    return I.clamp(0, 1)
++
++class SynthDataset(Dataset):
++    # Random aligned crops of a clear road image and its depth map (fog is added on the GPU each step).
++    def __init__(self, paths, size, length):
++        self.paths, self.size, self.length = paths, size, length
++    def __len__(self):
++        return self.length
++    def __getitem__(self, i):
++        p = random.choice(self.paths)
++        j = Image.open(p).convert("RGB"); d = Image.open(depth_path(p)).convert("L")
++        w, h = j.size; s = self.size
++        if w < s or h < s:
++            pad = (0, 0, max(0, s - w), max(0, s - h))
++            j = TF.pad(j, pad, padding_mode="reflect"); d = TF.pad(d, pad, padding_mode="reflect")
++            w, h = j.size
++        x0, y0 = random.randint(0, w - s), random.randint(0, h - s)
++        j = j.crop((x0, y0, x0 + s, y0 + s)); d = d.crop((x0, y0, x0 + s, y0 + s))
++        if random.random() < 0.5:
++            j = j.transpose(Image.FLIP_LEFT_RIGHT); d = d.transpose(Image.FLIP_LEFT_RIGHT)
++        return {"J": NORM_(TF.to_tensor(j)), "D": TF.to_tensor(d)}
++
++NORM_ = transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
++
++# ---- fixed synthetic val/test pairs (same fog every epoch, seeded) ----
++_g = torch.Generator().manual_seed(123)
++SYN_PAIRS = []
++for i, p in enumerate(SYN_HOLDOUT):
++    J = TF.to_tensor(Image.open(p).convert("RGB"))[None]
++    D = TF.to_tensor(Image.open(depth_path(p)).convert("L"))[None]
++    I = add_fog(J, D, gen=_g)
++    hp = CACHE_DIR / f"synfog_{i:03d}_{Path(p).stem}.png"
++    Image.fromarray((I[0].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)).save(hp)
++    SYN_PAIRS.append((hp, p, "synth-road"))
++SYN_VAL, SYN_TEST = SYN_PAIRS[:CFG["synth_val_n"]], SYN_PAIRS[CFG["synth_val_n"]:]
++print(f"synthetic road pairs: val {len(SYN_VAL)}  test {len(SYN_TEST)}")
++
++# ---- look at it: clear | depth | synthetic fog, next to real IDD-AW fog ----
++import matplotlib.pyplot as plt
++_show = SYN_PAIRS[:3]
++if _show:
++    fig, ax = plt.subplots(len(_show), 4, figsize=(18, 3.2 * len(_show)), squeeze=False)
++    for k, (hp, cp, _) in enumerate(_show):
++        ax[k, 0].imshow(Image.open(cp)); ax[k, 0].set_title("clear road")
++        ax[k, 1].imshow(Image.open(depth_path(cp)), cmap="magma"); ax[k, 1].set_title("depth (bright = far)")
++        ax[k, 2].imshow(Image.open(hp)); ax[k, 2].set_title("synthetic fog")
++        if k < len(IDD_VAL_CACHED):
++            ax[k, 3].imshow(Image.open(IDD_VAL_CACHED[k])); ax[k, 3].set_title("REAL IDD-AW fog (for comparison)")
++        for a in ax[k]: a.axis("off")
++    plt.tight_layout(); plt.savefig(RESULTS_DIR / "synthetic_fog_examples.png", dpi=80); plt.show()
++''')
++
++# ----------------------------------------------------------------------------
++code(r'''
+ NORM = transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+ 
+ class UnpairedDataset(Dataset):
+@@ -423,6 +610,9 @@
+ paired_loader = None
+ if CFG["lambda_paired"] > 0 and P_TRAIN:
+     paired_loader = DataLoader(PairedDataset(P_TRAIN, CFG["img_size"], CFG["steps_per_epoch"] * BS), **loader_kw)
++synth_loader = None
++if CFG["lambda_synth"] > 0 and SYN_TRAIN:
++    synth_loader = DataLoader(SynthDataset(SYN_TRAIN, CFG["img_size"], CFG["steps_per_epoch"] * BS), **loader_kw)
+ 
+ b = next(iter(unpaired_loader))
+ print("A", tuple(b["A"].shape), f"[{b['A'].min():.2f}, {b['A'].max():.2f}]", " B", tuple(b["B"].shape))
+@@ -667,7 +857,7 @@
+     scaler_D = torch.cuda.amp.GradScaler(enabled=bool(CFG["use_amp"]))
+ 
+ ARCH = {k: CFG[k] for k in ("ngf", "n_blocks", "n_masks", "ndf")}
+-BEST_KEY = "psnr+robusthaze"   # what best.pt is chosen by
++BEST_KEY = "psnr+synthroad"    # what best.pt is chosen by: mean of I/O-HAZE val PSNR and synthetic-road val PSNR
+ state = {"epoch": 0, "best_psnr": -1e9, "history": [], "best_key": BEST_KEY,   # best_psnr holds the best SCORE
+          "best_val_psnr": -1e9}                                                 # pure paired val PSNR
+ 
+@@ -682,31 +872,35 @@
+                 "scaler_G": scaler_G.state_dict(), "scaler_D": scaler_D.state_dict()}, tmp)
+     os.replace(tmp, path)
+     with open(str(path).replace(".pt", ".json"), "w") as f:
+-        json.dump({"epoch": state["epoch"], "best_psnr": state["best_psnr"]}, f)
++        json.dump({"epoch": state["epoch"], "best_psnr": state["best_psnr"], "phase": CFG["phase_tag"]}, f)
+ 
+ def save_generator(path):
+-    torch.save({"arch": ARCH, "epoch": state["epoch"], "G": G.state_dict()}, path)
++    torch.save({"arch": ARCH, "epoch": state["epoch"], "G": G.state_dict(), "phase": CFG["phase_tag"]}, path)
+ 
+-def _ckpt_epoch(p):
++def _ckpt_meta(p):
++    """(epoch, phase tag) from the .json sidecar, or from the file itself if there is none."""
+     meta = Path(str(p).replace(".pt", ".json"))
+     if meta.exists():
+-        return int(json.load(open(meta))["epoch"])
+-    return int(torch.load(p, map_location="cpu", weights_only=False)["epoch"])   # no sidecar: read the file itself
++        m = json.load(open(meta))
++        return int(m["epoch"]), m.get("phase")
++    ck = torch.load(p, map_location="cpu", weights_only=False)
++    return int(ck["epoch"]), ck.get("phase") or (ck.get("cfg") or {}).get("phase_tag")
+ 
+ def find_resume():
+-    """last.pt in /kaggle/working or an attached input. With resume_expect_epoch set, ONLY that epoch is accepted."""
++    """Phase-3 last.pt in /kaggle/working or an attached input. With resume_expect_epoch set, ONLY that epoch is accepted."""
+     cands = []
+     for p in list(CKPT_DIR.glob("last.pt")) + list(INPUT_ROOT.rglob("last.pt")):
+         if p.is_file():
+-            cands.append((_ckpt_epoch(p), p))
+-    for ep, p in sorted(cands):
+-        print(f"  found checkpoint: epoch {ep:3d}  {p}")
++            ep, ph = _ckpt_meta(p)
++            print(f"  found checkpoint: epoch {ep:3d}  phase {ph or 'old (runs 1-5)'}  {p}")
++            if ph == CFG["phase_tag"]:
++                cands.append((ep, p))
+     want = CFG["resume_expect_epoch"]
+     if want is None:
+         return max(cands, key=lambda t: t[0])[1] if cands else None
+     match = [p for ep, p in cands if ep == want]
+     if not match:
+-        raise RuntimeError(f"resume_expect_epoch={want} but no attached last.pt has that epoch "
++        raise RuntimeError(f"resume_expect_epoch={want} but no attached phase-3 last.pt has that epoch "
+                            f"(found {sorted(ep for ep, _ in cands)}). Attach the right checkpoint, or set "
+                            f"CFG['resume_expect_epoch'] to one of these / None. Not starting from scratch silently.")
+     return match[0]
+@@ -727,14 +921,49 @@
+         src = resume.parent / name
+         if src.exists() and src.resolve() != (CKPT_DIR / name).resolve():
+             shutil.copy(src, CKPT_DIR / name)
+-    if ck.get("best_key") != BEST_KEY:
++    if False and ck.get("best_key") != BEST_KEY:   # phase-3 checkpoints always use BEST_KEY
+         # session-1 checkpoints were chosen by PSNR only; keep that model, restart the best-score tracking
+         if (CKPT_DIR / "G_best.pt").exists():
+             shutil.copy(CKPT_DIR / "G_best.pt", CKPT_DIR / "G_best_phase1_psnr_only.pt")
+         state["best_psnr"] = -1e9
+         print("best-checkpoint rule changed to PSNR + robust haze reduction; previous best kept as G_best_phase1_psnr_only.pt")
+-    print(f"RESUMED from {resume} at epoch {state['epoch']}")
++    print(f"RESUMED phase 3 from {resume} at epoch {state['epoch']}")
+     del ck
++elif CFG["init_from_epoch"] is not None:
++    # First phase-3 session: weights only (fresh optimiser / LR schedule / epoch counter / best tracking)
++    want = CFG["init_from_epoch"]
++    found = {}
++    for name in ("best.pt", "G_best.pt", "last.pt"):
++        for p in INPUT_ROOT.rglob(name):
++            if p.is_file():
++                ep, ph = _ckpt_meta(p)
++                if ph != CFG["phase_tag"]:
++                    found.setdefault(name, []).append((ep, p))
++    full = [p for ep, p in found.get("best.pt", []) + found.get("last.pt", []) if ep == want]
++    gonly = [p for ep, p in found.get("G_best.pt", []) if ep == want]
++    if not full and not gonly:
++        raise RuntimeError(f"init_from_epoch={want}: no attached best.pt / G_best.pt / last.pt of that epoch. Found: "
++                           + str({k: sorted(ep for ep, _ in v) for k, v in found.items()})
++                           + ". Attach the run-5 notebook output, or set CFG['init_from_epoch'].")
++    src = full[0] if full else gonly[0]
++    ck = torch.load(src, map_location=device, weights_only=False)
++    assert ck["arch"] == ARCH, f"checkpoint arch {ck['arch']} != current {ARCH}; set CFG to match"
++    G.load_state_dict(ck["G"])
++    print(f"INIT G from {src} (epoch {ck['epoch']})")
++    if "F" in ck:
++        Fg.load_state_dict(ck["F"]); D_A.load_state_dict(ck["D_A"]); D_B.load_state_dict(ck["D_B"])
++        print("  F, D_A, D_B from the same file")
++    else:
++        rest = sorted(found.get("last.pt", []), key=lambda t: t[0])
++        same = [(ep, p) for ep, p in rest if p.parent == src.parent] or rest
++        if same:
++            ck2 = torch.load(same[-1][1], map_location=device, weights_only=False)
++            Fg.load_state_dict(ck2["F"]); D_A.load_state_dict(ck2["D_A"]); D_B.load_state_dict(ck2["D_B"])
++            print(f"  F, D_A, D_B from {same[-1][1]} (epoch {same[-1][0]}): G_best.pt holds only G")
++            del ck2
++        else:
++            print("  WARNING: no checkpoint with F / D found; they start from scratch (G is what matters)")
++    del ck
+ else:
+     print("No checkpoint found - training from scratch")
+ 
+@@ -749,7 +978,9 @@
+ md(r"""
+ ## 6. Train
+ 
+-Per step: CycleGAN (adversarial + cycle + identity) on unpaired hazy/clear crops, a supervised L1 term on aligned I-HAZE/O-HAZE pairs, a **smooth** dark-channel haze loss (patch average, sky ignored), a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), and a slower, label-smoothed discriminator. a **colour-cast** penalty (stops "haze removal" by tinting), a **structure** penalty (output must be a local affine map of the input, so no invented skylines / checkerboards), `best.pt` = val PSNR + min(0.05 × robust IDD-AW haze reduction %, 1.0), with the bonus only counted when specks, cast and brightness stay sane; `G_best_psnr.pt` = best pure val PSNR. The starting model is scored before the first update, and training auto-stops if IDD-AW outputs stay unchanged or tinted for 3 epochs. Every epoch: val PSNR/SSIM + IDD-AW haze density; `last.pt` saved every epoch, `best.pt` when val PSNR improves. Stops cleanly before the Kaggle time limit.
++**Phase 3:** each step also adds fog to a batch of clear road crops (random density / colour / blur / noise) and trains G with L1 to undo it (`synth=` in the log). `best.pt` = mean of I/O-HAZE val PSNR and synthetic-road val PSNR (−2 if the IDD-AW guards fail).
++
++Per step: CycleGAN (adversarial ×0.2 + cycle + identity) on unpaired hazy/clear crops, supervised L1 on aligned I-HAZE/O-HAZE pairs and on synthetic foggy-road pairs, a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), a light **colour-cast** penalty (stops "haze removal" by tinting) and a **structure** penalty (output must be a local affine map of the input, so no invented skylines / checkerboards). The dark-channel haze loss is off in phase 3 (`lambda_dcp=0`). `best.pt` / `G_best.pt` = highest **0.5 × (I/O-HAZE val PSNR + synthetic-road val PSNR)**, minus 2 when the IDD-AW guards (specks, cast, invented texture, darkening) fail; `G_best_psnr.pt` = best pure I/O-HAZE val PSNR. The starting model is scored before the first update, and training auto-stops if IDD-AW outputs stay unchanged or flagged for 3 epochs. `last.pt` is saved every epoch; training stops cleanly before the Kaggle time limit.
+ """)
+ 
+ code(r'''
+@@ -768,7 +999,7 @@
+ def save_samples(epoch):
+     G.eval()
+     rows = []
+-    srcs = [h for h, _, _ in P_VAL[:2]] + IDD_VAL_SUBSET[:4]
++    srcs = [h for h, _, _ in P_VAL[:1]] + [h for h, _, _ in SYN_VAL[:1]] + IDD_VAL_SUBSET[:4]
+     for p in srcs:
+         x = load_tensor(p, short=256)
+         out, attn = dehaze(G, x)
+@@ -798,8 +1029,8 @@
+         return False, "no IDD-AW val"
+     bad = []
+     if nr["speck_out_%"] > 2 * nr["speck_in_%"] + 0.05: bad.append("SPECKS")
+-    if nr["cast_%"] > base["cast_%"] + 1.0:              bad.append("CAST")
+-    if nr["newtex"] > 2 * base["newtex"] + 0.5:          bad.append("INVENTED")
++    if nr["cast_%"] > base["cast_%"] + 1.5:              bad.append("CAST")
++    if nr["newtex"] > max(2 * base["newtex"] + 0.5, 1.5): bad.append("INVENTED")   # real dehazing 0.35-0.8, fakes 3-6.5
+     if nr["lum_ratio"] < 0.5:                            bad.append("DARK")
+     return not bad, "+".join(bad)
+ 
+@@ -811,9 +1042,12 @@
+             f"{nr['keep_p10']:.3f}/{nr['keep_p50']:.3f}/{nr['keep_p90']:.3f} (>0.99: {nr['keep_gt099_%']:.1f}%)")
+ 
+ # Before any update: score the starting model on the same fixed images, so every epoch below can be compared to it
+-val0 = eval_paired(G, P_VAL); nr0 = eval_noref(G, IDD_VAL_SUBSET)
++val0 = eval_paired(G, P_VAL); nr0 = eval_noref(G, IDD_VAL_SUBSET); syn0 = eval_paired(G, SYN_VAL)
+ print(f"BASELINE @ epoch {start_epoch} (before training): val PSNR {val0['all']['psnr']:.3f}"
+       + "".join(f"  {s} {r['psnr']:.2f} (hazy input {r['psnr_in']:.2f})" for s, r in val0.items() if s != "all"))
++for s, r in syn0.items():
++    if s != "all":
++        print(f"  synthetic road fog val: PSNR {r['psnr']:.2f} (hazy input {r['psnr_in']:.2f})  SSIM {r['ssim']:.4f} (input {r['ssim_in']:.4f})")
+ if nr0:
+     print("  IDD-AW: " + fmt_nr(nr0))
+ CAST_BASE = {"cast_%": nr0["cast_%"] if nr0 else 0.0, "newtex": nr0["newtex"] if nr0 else 0.0}
+@@ -834,6 +1068,7 @@
+     t0 = time.time()
+     sums = {}
+     paired_iter = iter(paired_loader) if paired_loader is not None else None
++    synth_iter = iter(synth_loader) if synth_loader is not None else None
+     for step, batch in enumerate(unpaired_loader):
+         real_A = batch["A"].to(device, non_blocking=True)   # hazy
+         real_B = batch["B"].to(device, non_blocking=True)   # clear
+@@ -848,8 +1083,8 @@
+             fake_A = Fg(real_B)[0]
+             rec_B  = G(fake_A)[0]
+             pB, pA = D_B(fake_B), D_A(fake_A)
+-            loss_gan = mse(pB.float(), torch.ones_like(pB, dtype=torch.float32)) + \
+-                       mse(pA.float(), torch.ones_like(pA, dtype=torch.float32))
++            loss_gan = (mse(pB.float(), torch.ones_like(pB, dtype=torch.float32)) +
++                        mse(pA.float(), torch.ones_like(pA, dtype=torch.float32))) * CFG["lambda_gan"]
+             loss_cyc = (l1(rec_A, real_A) + l1(rec_B, real_B)) * CFG["lambda_cycle"]
+             loss_idt = torch.zeros((), device=device)
+             if CFG["lambda_identity"] > 0:
+@@ -880,7 +1115,14 @@
+                 pbatch = next(paired_iter)
+                 ph, pc = pbatch["A"].to(device, non_blocking=True), pbatch["B"].to(device, non_blocking=True)
+                 loss_pair = (l1(G(ph)[0], pc) + l1(Fg(pc)[0], ph)) * CFG["lambda_paired"]
+-            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_dcp + loss_speck + loss_cast + loss_struct + loss_keep
++            loss_synth = torch.zeros((), device=device)
++            if synth_iter is not None:
++                sb = next(synth_iter)
++                sj = sb["J"].to(device, non_blocking=True); sd = sb["D"].to(device, non_blocking=True)
++                with torch.no_grad():
++                    sh = add_fog(to01(sj), sd.float()) * 2 - 1           # foggy version of the clear crop
++                loss_synth = (l1(G(sh)[0], sj) + 0.5 * l1(Fg(sj)[0], sh)) * CFG["lambda_synth"]
++            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_synth + loss_dcp + loss_speck + loss_cast + loss_struct + loss_keep
+         scaler_G.scale(loss_G).backward()
+         scaler_G.step(opt_G); scaler_G.update()
+ 
+@@ -897,7 +1139,7 @@
+         scaler_D.step(opt_D); scaler_D.update()
+ 
+         for k, v in (("G", loss_G), ("gan", loss_gan), ("cyc", loss_cyc), ("idt", loss_idt),
+-                     ("pair", loss_pair), ("dcp", loss_dcp), ("speck", loss_speck), ("cast", loss_cast), ("struct", loss_struct), ("keep", loss_keep),
++                     ("pair", loss_pair), ("synth", loss_synth), ("dcp", loss_dcp), ("speck", loss_speck), ("cast", loss_cast), ("struct", loss_struct), ("keep", loss_keep),
+                      ("keepfrac", keep), ("D", loss_D)):
+             sums[k] = sums.get(k, 0.0) + float(v.detach())
+         if not math.isfinite(loss_G.item()) or not math.isfinite(loss_D.item()):
+@@ -914,10 +1156,12 @@
+     # ---------------- validation ----------------
+     val = eval_paired(G, P_VAL)
+     nr = eval_noref(G, IDD_VAL_SUBSET)
++    syn = eval_paired(G, SYN_VAL)
+     state["epoch"] = epoch + 1
+     rec = {"epoch": epoch + 1, "lr": opt_G.param_groups[0]["lr"], "train_min": train_time / 60,
+            **{f"loss_{k}": v / n for k, v in sums.items()},
+            "val_psnr": val["all"]["psnr"], "val_ssim": val["all"]["ssim"],
++           "val_psnr_synthroad": syn["all"]["psnr"], "val_ssim_synthroad": syn["all"]["ssim"],
+            **{f"val_psnr_{s}": r["psnr"] for s, r in val.items() if s != "all"},
+            **{f"val_ssim_{s}": r["ssim"] for s, r in val.items() if s != "all"},
+            **({"idd_dcp_out": nr["dcp_out"], "idd_dcp_in": nr["dcp_in"], "idd_haze_red_%": nr["haze_reduction_%"],
+@@ -928,10 +1172,9 @@
+                **{f"idd_change_{c}": v for c, v in zip("rgb", nr["chan_change_rgb"])}} if nr else {})}
+     state["history"].append(rec)
+ 
+-    # the haze bonus only counts if there are no new specks / colour cast / heavy darkening, and is capped
++    # phase 3: score = mean of real-haze PSNR (I/O-HAZE) and synthetic-road PSNR; -2 if IDD-AW shows specks/cast/fakes
+     ok, why = guards(nr, CAST_BASE)
+-    bonus = min(CFG["score_haze_weight"] * max(nr["haze_reduction_%"], 0.0), CFG["score_haze_cap"]) if ok else 0.0
+-    score = val["all"]["psnr"] + bonus
++    score = 0.5 * (val["all"]["psnr"] + syn["all"]["psnr"]) - (0.0 if ok else 2.0)
+     rec["score"] = score; rec["guards_ok"] = int(ok)
+     improved = score > state["best_psnr"]
+     if improved:
+@@ -952,10 +1195,11 @@
+ 
+     epoch_times.append(time.time() - t0)
+     msg = (f"Epoch {epoch+1:3d}/{CFG['total_epochs']} | {epoch_times[-1]/60:5.1f} min | "
+-           f"G {rec['loss_G']:.3f} D {rec['loss_D']:.3f} | val PSNR {val['all']['psnr']:.2f} SSIM {val['all']['ssim']:.4f}")
++           f"G {rec['loss_G']:.3f} D {rec['loss_D']:.3f} | val PSNR {val['all']['psnr']:.2f} SSIM {val['all']['ssim']:.4f} | "
++           f"synth-road PSNR {syn['all']['psnr']:.2f} SSIM {syn['all']['ssim']:.4f}")
+     print(msg + f" | score {score:.2f}" + (" ★ best" if improved else "") + (" (best PSNR)" if psnr_improved else ""))
+     if nr:
+-        print("    IDD-AW: " + fmt_nr(nr) + ("" if ok else f"  [{why}: haze bonus ignored]"))
++        print("    IDD-AW: " + fmt_nr(nr) + ("" if ok else f"  [{why}: score -2]"))
+ 
+     stuck = (not nr) or nr["mean_change"] < CFG["stuck_change"]
+     bad_streak = bad_streak + 1 if (stuck or not ok) else 0
+@@ -995,10 +1239,12 @@
+     import pandas as pd
+     h = pd.DataFrame(state["history"])
+     fig, ax = plt.subplots(1, 3, figsize=(18, 4))
+-    for k in ("loss_G", "loss_D", "loss_cyc", "loss_pair"):
++    for k in ("loss_G", "loss_D", "loss_cyc", "loss_pair", "loss_synth"):
+         if k in h: ax[0].plot(h.epoch, h[k], label=k)
+     ax[0].set_title("losses"); ax[0].legend(); ax[0].set_xlabel("epoch")
+-    ax[1].plot(h.epoch, h.val_psnr, label="val PSNR"); ax[1].set_title("val PSNR (dB)"); ax[1].set_xlabel("epoch")
++    ax[1].plot(h.epoch, h.val_psnr, label="I/O-HAZE val")
++    if "val_psnr_synthroad" in h: ax[1].plot(h.epoch, h.val_psnr_synthroad, label="synthetic road val")
++    ax[1].legend(); ax[1].set_title("val PSNR (dB)"); ax[1].set_xlabel("epoch")
+     ax[2].plot(h.epoch, h.val_ssim, label="val SSIM"); ax[2].set_title("val SSIM"); ax[2].set_xlabel("epoch")
+     plt.tight_layout(); plt.savefig(RESULTS_DIR / "training_curves.png", dpi=110); plt.show()
+ ''')
+@@ -1028,6 +1274,13 @@
+     print(f"{sub:8s} n={r['n']:3d} | PSNR hazy {r['psnr_in']:.2f} -> dehazed {r['psnr']:.2f} dB | "
+           f"SSIM hazy {r['ssim_in']:.4f} -> dehazed {r['ssim']:.4f}")
+ print(f"ALL      PSNR {test['all']['psnr']:.2f}  SSIM {test['all']['ssim']:.4f}")
++syn_test = eval_paired(G_eval, SYN_TEST)
++for sub, r in syn_test.items():
++    if sub == "all":
++        continue
++    rows.append([sub, r["n"], f"{r['psnr_in']:.2f}", f"{r['psnr']:.2f}", f"{r['ssim_in']:.4f}", f"{r['ssim']:.4f}"])
++    print(f"{sub} (held-out clear roads + synthetic fog) n={r['n']} | PSNR hazy {r['psnr_in']:.2f} -> dehazed {r['psnr']:.2f} dB"
++          f" | SSIM hazy {r['ssim_in']:.4f} -> dehazed {r['ssim']:.4f}")
+ 
+ nr_all = eval_noref(G_eval, IDD_VAL_CACHED)
+ if nr_all:
+@@ -1040,7 +1293,7 @@
+     w = csv.writer(f)
+     w.writerow(["subset", "n", "psnr_hazy", "psnr_dehazed", "ssim_hazy", "ssim_dehazed"])
+     w.writerows(rows)
+-    w.writerow(["ALL", test["all"]["n"], "", f"{test['all']['psnr']:.2f}", "", f"{test['all']['ssim']:.4f}"])
++    w.writerow(["ALL (i-haze+o-haze)", test["all"]["n"], "", f"{test['all']['psnr']:.2f}", "", f"{test['all']['ssim']:.4f}"])
+     if nr_all:
+         w.writerow([]); w.writerow(["iddaw_fog_val", "n", "robust_dcp_in", "robust_dcp_out", "haze_reduction_%",
+                                     "contrast_in", "contrast_out", "speck_in_%", "speck_out_%", "mean_pixel_change",
+@@ -1055,7 +1308,7 @@
+ 
+ code(r'''
+ # Visual comparison: hazy | dehazed | (ground truth if paired)
+-show = [(h, c) for h, c, _ in P_TEST[:3]] + [(p, None) for p in IDD_VAL_CACHED[:3]]
++show = [(h, c) for h, c, _ in P_TEST[:2]] + [(h, c) for h, c, _ in SYN_TEST[:2]] + [(p, None) for p in IDD_VAL_CACHED[:3]]
+ if show:
+     fig, axes = plt.subplots(len(show), 3, figsize=(15, 4.2 * len(show)), squeeze=False)
+     for i, (h, c) in enumerate(show):

@@ -1,0 +1,157 @@
+--- build_nb_v5.py	2026-11-30 19:45:08
++++ build_nb.py	2026-11-30 19:45:46
+@@ -74,8 +74,8 @@
+     # Haze loss v2. Session 2's loss used the patch MINIMUM, which the model gamed by planting one dark (magenta)
+     # pixel per 15x15 patch. v2 uses the patch AVERAGE of the per-pixel RGB minimum: only darkening most pixels
+     # (= removing the grey airlight) lowers it, a few dots barely move it.
+-    lambda_dcp=1.0,
+-    dcp_sky_threshold=0.92,   # pixels whose INPUT dark channel is above this (bright sky / glare) are ignored by it
++    lambda_dcp=0.5,           # was 1.0: run 4 showed it drives invented content into foggy sky (see lambda_struct)
++    dcp_sky_threshold=0.85,   # was 0.92: pinkish fog-sky sat just under 0.92 and got "dehazed" into a yellow band
+     lambda_speck=10.0,        # penalty on isolated pixels darker than their 3x3 neighbourhood median
+     # Keep penalty v2 (logit margin). In run 3 the copy-input slot was saturated at 1.0000 on every IDD-AW pixel,
+     # so softmax passed ~1e-8 of every gradient (haze, GAN, keep) -> nothing changed for 26 epochs. v2 penalises the
+@@ -90,6 +90,13 @@
+     # (e.g. magenta on a grey road) is penalised. Measured on 8x8 patches, above a small tolerance.
+     lambda_cast=10.0,
+     cast_tol=0.02,
++    # Structure loss (run 4: fake skylines / buildings / checkerboard drawn into empty foggy sky). With a smooth
++    # transmission t, a dehazed image is LOCALLY an affine map of the hazy one (J = I/t - A(1-t)/t), so in each 7x7
++    # window the output's variance must be explained by a linear fit to the input's. Unexplained variance =
++    # invented texture. Measured on run-4 samples: good I-HAZE/O-HAZE dehazing 0.35-0.8e-3, broken IDD-AW outputs
++    # (fake skylines, checkerboard) 3-6.5e-3. Tolerance sits above the good ones.
++    lambda_struct=100.0,
++    struct_tol=5e-4,
+     score_haze_weight=0.05,   # best checkpoint = val PSNR + min(0.05 * robust IDD-AW haze reduction %, score_haze_cap)
+     score_haze_cap=1.0,       # haze can add at most +1.0 to the score, so it can't hide a >1 dB PSNR loss
+                               # (G_best_psnr.pt is also kept: best pure val PSNR)
+@@ -336,7 +343,19 @@
+     co = F.avg_pool2d(out01 - out01.mean(1, keepdim=True), k)
+     a = ((co * ci).sum(1, keepdim=True) / (ci.pow(2).sum(1, keepdim=True) + 1e-4)).clamp(0, 4)
+     return (co - a * ci).norm(dim=1)
++
++def _box(x, k):
++    return F.avg_pool2d(x, k, 1, k // 2, count_include_pad=False)
+ 
++def new_texture(in01, out01, k=7, eps=1e-4):
++    """Per-pixel variance of the output luma NOT explained by a local affine map of the input luma (guided filter)."""
++    x = 0.299 * in01[:, 0:1] + 0.587 * in01[:, 1:2] + 0.114 * in01[:, 2:3]
++    y = 0.299 * out01[:, 0:1] + 0.587 * out01[:, 1:2] + 0.114 * out01[:, 2:3]
++    mx, my = _box(x, k), _box(y, k)
++    vx = (_box(x * x, k) - mx * mx).clamp(min=0); vy = (_box(y * y, k) - my * my).clamp(min=0)
++    cxy = _box(x * y, k) - mx * my
++    return (vy - cxy * cxy / (vx + eps)).clamp(min=0)
++
+ def luminance(x01):
+     return 0.299 * x01[:, 0] + 0.587 * x01[:, 1] + 0.114 * x01[:, 2]
+ 
+@@ -590,7 +609,7 @@
+ @torch.no_grad()
+ def eval_noref(gen, paths):
+     dcp_in, dcp_out, con_in, con_out, sp_in, sp_out, change = [], [], [], [], [], [], []
+-    cast, chan, clip_in, clip_out, lum_in, lum_out, keeps = [], [], [], [], [], [], []
++    cast, tex, chan, clip_in, clip_out, lum_in, lum_out, keeps = [], [], [], [], [], [], [], []
+     for p in paths:
+         x = load_tensor(p).to(device); out, attn = dehaze(gen, x)
+         x01, o01 = to01(x), to01(out)
+@@ -599,6 +618,7 @@
+         sp_in.append(speck_rate(x01)); sp_out.append(speck_rate(o01))
+         change.append((o01 - x01).abs().mean().item())
+         cast.append(cast_map(x01, o01).mean().item() * 100)
++        tex.append(new_texture(x01, o01).mean().item() * 1e3)
+         chan.append((o01 - x01).mean(dim=(0, 2, 3)).cpu().numpy())
+         clip_in.append(((x01 <= 0.002) | (x01 >= 0.998)).float().mean().item() * 100)
+         clip_out.append(((o01 <= 0.002) | (o01 >= 0.998)).float().mean().item() * 100)
+@@ -607,7 +627,7 @@
+     if not paths:
+         return {}
+     kp = torch.cat(keeps).numpy(); ch = np.mean(chan, axis=0)
+-    return {"cast_%": float(np.mean(cast)), "chan_change_rgb": [float(v) for v in ch],
++    return {"cast_%": float(np.mean(cast)), "newtex": float(np.mean(tex)), "chan_change_rgb": [float(v) for v in ch],
+             "clip_in_%": float(np.mean(clip_in)), "clip_out_%": float(np.mean(clip_out)),
+             "lum_ratio": float(np.mean(lum_out) / max(np.mean(lum_in), 1e-6)),
+             "keep_p10": float(np.percentile(kp, 10)), "keep_p50": float(np.percentile(kp, 50)),
+@@ -729,7 +749,7 @@
+ md(r"""
+ ## 6. Train
+ 
+-Per step: CycleGAN (adversarial + cycle + identity) on unpaired hazy/clear crops, a supervised L1 term on aligned I-HAZE/O-HAZE pairs, a **smooth** dark-channel haze loss (patch average, sky ignored), a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), and a slower, label-smoothed discriminator. a **colour-cast** penalty (stops "haze removal" by tinting), `best.pt` = val PSNR + min(0.05 × robust IDD-AW haze reduction %, 1.0), with the bonus only counted when specks, cast and brightness stay sane; `G_best_psnr.pt` = best pure val PSNR. The starting model is scored before the first update, and training auto-stops if IDD-AW outputs stay unchanged or tinted for 3 epochs. Every epoch: val PSNR/SSIM + IDD-AW haze density; `last.pt` saved every epoch, `best.pt` when val PSNR improves. Stops cleanly before the Kaggle time limit.
++Per step: CycleGAN (adversarial + cycle + identity) on unpaired hazy/clear crops, a supervised L1 term on aligned I-HAZE/O-HAZE pairs, a **smooth** dark-channel haze loss (patch average, sky ignored), a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), and a slower, label-smoothed discriminator. a **colour-cast** penalty (stops "haze removal" by tinting), a **structure** penalty (output must be a local affine map of the input, so no invented skylines / checkerboards), `best.pt` = val PSNR + min(0.05 × robust IDD-AW haze reduction %, 1.0), with the bonus only counted when specks, cast and brightness stay sane; `G_best_psnr.pt` = best pure val PSNR. The starting model is scored before the first update, and training auto-stops if IDD-AW outputs stay unchanged or tinted for 3 epochs. Every epoch: val PSNR/SSIM + IDD-AW haze density; `last.pt` saved every epoch, `best.pt` when val PSNR improves. Stops cleanly before the Kaggle time limit.
+ """)
+ 
+ code(r'''
+@@ -779,13 +799,14 @@
+     bad = []
+     if nr["speck_out_%"] > 2 * nr["speck_in_%"] + 0.05: bad.append("SPECKS")
+     if nr["cast_%"] > base["cast_%"] + 1.0:              bad.append("CAST")
++    if nr["newtex"] > 2 * base["newtex"] + 0.5:          bad.append("INVENTED")
+     if nr["lum_ratio"] < 0.5:                            bad.append("DARK")
+     return not bad, "+".join(bad)
+ 
+ def fmt_nr(nr):
+     r, g, b = nr["chan_change_rgb"]
+     return (f"haze {nr['haze_reduction_%']:+.1f}% change {nr['mean_change']:.6f} (RGB {r:+.4f} {g:+.4f} {b:+.4f}) "
+-            f"cast {nr['cast_%']:.2f}% lum x{nr['lum_ratio']:.3f} clip {nr['clip_in_%']:.2f}->{nr['clip_out_%']:.2f}% "
++            f"cast {nr['cast_%']:.2f}% invented {nr['newtex']:.3f} lum x{nr['lum_ratio']:.3f} clip {nr['clip_in_%']:.2f}->{nr['clip_out_%']:.2f}% "
+             f"specks {nr['speck_in_%']:.2f}->{nr['speck_out_%']:.2f}% | copy weight p10/50/90 "
+             f"{nr['keep_p10']:.3f}/{nr['keep_p50']:.3f}/{nr['keep_p90']:.3f} (>0.99: {nr['keep_gt099_%']:.1f}%)")
+ 
+@@ -795,7 +816,7 @@
+       + "".join(f"  {s} {r['psnr']:.2f} (hazy input {r['psnr_in']:.2f})" for s, r in val0.items() if s != "all"))
+ if nr0:
+     print("  IDD-AW: " + fmt_nr(nr0))
+-CAST_BASE = {"cast_%": nr0["cast_%"] if nr0 else 0.0}
++CAST_BASE = {"cast_%": nr0["cast_%"] if nr0 else 0.0, "newtex": nr0["newtex"] if nr0 else 0.0}
+ bad_streak = 0
+ stopped_reason = None
+ print(f"Training epochs {start_epoch + 1}..{CFG['total_epochs']}  ({CFG['steps_per_epoch']} steps x batch {BS})")
+@@ -847,6 +868,9 @@
+             loss_cast = torch.zeros((), device=device)
+             if CFG["lambda_cast"] > 0:
+                 loss_cast = F.relu(cast_map(to01(real_A).float(), fb01.float()) - CFG["cast_tol"]).mean() * CFG["lambda_cast"]
++            loss_struct = torch.zeros((), device=device)
++            if CFG["lambda_struct"] > 0:
++                loss_struct = F.relu(new_texture(to01(real_A).float(), fb01.float()) - CFG["struct_tol"]).mean() * CFG["lambda_struct"]
+             margin = logits_A[:, -1] - torch.logsumexp(logits_A[:, :-1], dim=1)    # copy-slot log-odds per pixel
+             m0 = math.log(CFG["keep_max"] / (1 - CFG["keep_max"]))
+             loss_keep = F.relu(margin - m0).mean() * CFG["lambda_keep"]             # linear: never saturates
+@@ -856,7 +880,7 @@
+                 pbatch = next(paired_iter)
+                 ph, pc = pbatch["A"].to(device, non_blocking=True), pbatch["B"].to(device, non_blocking=True)
+                 loss_pair = (l1(G(ph)[0], pc) + l1(Fg(pc)[0], ph)) * CFG["lambda_paired"]
+-            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_dcp + loss_speck + loss_cast + loss_keep
++            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_dcp + loss_speck + loss_cast + loss_struct + loss_keep
+         scaler_G.scale(loss_G).backward()
+         scaler_G.step(opt_G); scaler_G.update()
+ 
+@@ -873,7 +897,7 @@
+         scaler_D.step(opt_D); scaler_D.update()
+ 
+         for k, v in (("G", loss_G), ("gan", loss_gan), ("cyc", loss_cyc), ("idt", loss_idt),
+-                     ("pair", loss_pair), ("dcp", loss_dcp), ("speck", loss_speck), ("cast", loss_cast), ("keep", loss_keep),
++                     ("pair", loss_pair), ("dcp", loss_dcp), ("speck", loss_speck), ("cast", loss_cast), ("struct", loss_struct), ("keep", loss_keep),
+                      ("keepfrac", keep), ("D", loss_D)):
+             sums[k] = sums.get(k, 0.0) + float(v.detach())
+         if not math.isfinite(loss_G.item()) or not math.isfinite(loss_D.item()):
+@@ -898,7 +922,7 @@
+            **{f"val_ssim_{s}": r["ssim"] for s, r in val.items() if s != "all"},
+            **({"idd_dcp_out": nr["dcp_out"], "idd_dcp_in": nr["dcp_in"], "idd_haze_red_%": nr["haze_reduction_%"],
+                "idd_speck_in_%": nr["speck_in_%"], "idd_speck_out_%": nr["speck_out_%"],
+-               "idd_mean_change": nr["mean_change"], "idd_cast_%": nr["cast_%"], "idd_lum_ratio": nr["lum_ratio"],
++               "idd_mean_change": nr["mean_change"], "idd_cast_%": nr["cast_%"], "idd_newtex": nr["newtex"], "idd_lum_ratio": nr["lum_ratio"],
+                "idd_clip_out_%": nr["clip_out_%"], "idd_keep_p50": nr["keep_p50"], "idd_keep_p90": nr["keep_p90"],
+                "idd_keep_gt099_%": nr["keep_gt099_%"],
+                **{f"idd_change_{c}": v for c, v in zip("rgb", nr["chan_change_rgb"])}} if nr else {})}
+@@ -1020,10 +1044,10 @@
+     if nr_all:
+         w.writerow([]); w.writerow(["iddaw_fog_val", "n", "robust_dcp_in", "robust_dcp_out", "haze_reduction_%",
+                                     "contrast_in", "contrast_out", "speck_in_%", "speck_out_%", "mean_pixel_change",
+-                                    "cast_%", "lum_ratio", "clip_out_%", "keep_p50", "keep_gt099_%"])
++                                    "cast_%", "invented_texture_e-3", "lum_ratio", "clip_out_%", "keep_p50", "keep_gt099_%"])
+         w.writerow(["", nr_all["n"], f"{nr_all['dcp_in']:.4f}", f"{nr_all['dcp_out']:.4f}", f"{nr_all['haze_reduction_%']:.1f}",
+                     f"{nr_all['contrast_in']:.4f}", f"{nr_all['contrast_out']:.4f}", f"{nr_all['speck_in_%']:.3f}",
+-                    f"{nr_all['speck_out_%']:.3f}", f"{nr_all['mean_change']:.6f}", f"{nr_all['cast_%']:.3f}",
++                    f"{nr_all['speck_out_%']:.3f}", f"{nr_all['mean_change']:.6f}", f"{nr_all['cast_%']:.3f}", f"{nr_all['newtex']:.3f}",
+                     f"{nr_all['lum_ratio']:.4f}", f"{nr_all['clip_out_%']:.3f}", f"{nr_all['keep_p50']:.4f}",
+                     f"{nr_all['keep_gt099_%']:.2f}"])
+ print("saved", RESULTS_DIR / "metrics_summary.csv")
