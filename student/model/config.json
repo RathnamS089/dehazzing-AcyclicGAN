@@ -1,0 +1,15 @@
+{
+ "architecture": "EdgeDehazeGenerator",
+ "ngf": 32,
+ "n_blocks": 6,
+ "n_masks": 4,
+ "preset": "small",
+ "distilled_from": "your-hf-username/dehaze-aggan-teacher",
+ "teacher_epoch": 39,
+ "export_hw": [
+  360,
+  640
+ ],
+ "onnx_input": "RGB float32 [0,1], (1,3,H,W)",
+ "onnx_output": "RGB float32 [0,1], (1,3,H,W)"
+}

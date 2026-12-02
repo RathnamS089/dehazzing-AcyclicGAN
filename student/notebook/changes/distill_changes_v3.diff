@@ -1,0 +1,216 @@
+--- distill_v2
++++ distill_v3
+@@ -40,7 +40,14 @@
+ CFG = dict(
+     student="small",
+     img_size=256, batch_size=8,
+-    total_steps=30000,            # ~2-4 h on a T4
++    total_steps=30000,            # stage 1 (~3 h on a T4)
++    # Stage 2 (BatchNorm fix). Run 1 of this notebook trained with three SEPARATE student batches per step (real fog,
++    # I/O-HAZE, dense synthetic fog), so BatchNorm's running statistics were a blend that matches none of them: the
++    # student matched the teacher at 33-37 dB with per-batch statistics but ~20 dB in eval mode (red road cast, blotches).
++    # Stage 2 recalibrates the running statistics on MIXED batches, freezes them and fine-tunes the weights to them.
++    bn_recal_batches=200,
++    bn_fix_steps=6000,            # ~35 min on a T4
++    bn_fix_lr=2e-5,
+     lr=2e-4, weight_decay=0.0,
+     lambda_teacher=1.0,           # L1 to the teacher output  (main distillation signal)
+     lambda_perc=0.1,              # VGG perceptual distance to the teacher (skipped if VGG can't download)
+@@ -65,7 +72,8 @@
+ )
+ if SMOKE:
+     STUDENT_PRESETS["small"] = (8, 1, 4)
+-    CFG.update(img_size=64, batch_size=2, total_steps=6, eval_every=3, export_hw=(64, 96), calib_images=4,
++    CFG.update(img_size=64, batch_size=2, total_steps=int(os.environ.get("DEHAZE_SMOKE_STEPS", 6)), eval_every=3,
++               bn_recal_batches=2, bn_fix_steps=3, export_hw=(64, 96), calib_images=4,
+                unpaired_cache_short=80, paired_cache_short=96, eval_short=96, num_workers=0, lambda_perc=0.0,
+                teacher_epoch=(int(os.environ["DEHAZE_TEACHER_EPOCH"]) if os.environ.get("DEHAZE_TEACHER_EPOCH") else None),
+                depth_model=os.environ.get("DEHAZE_DEPTH_MODEL") or None, synth_holdout=3, synth_val_n=1,
+@@ -630,6 +638,11 @@
+ print(f"teacher: {n_params(teacher)/1e6:.2f}M params, {gmacs(teacher, CFG['export_hw']):.1f} GMACs @ {CFG['export_hw']}")
+ ## 6. Distill: train the student to copy the teacher
+ 
++**BatchNorm:** all inputs of a step go through the student as ONE batch, so its BatchNorm statistics are those of the
++real mix. After stage 1, stage 2 recalibrates the running statistics on mixed batches, freezes them and fine-tunes the
++weights for `bn_fix_steps` at a low LR, so the exported model (which always uses the running statistics) behaves like
++the trained one. `vs teacher` in the log is measured in eval mode: it is the number to watch.
++
+ Loss = L1(student, teacher) + 0.1 × VGG perceptual(student, teacher) + L1(student, ground truth) on I/O-HAZE pairs
+ + on **synthetic foggy roads** (fog added on the fly, same recipe as training): L1(student, teacher) + L1(student, clear road).
+ The best student = highest mean of I/O-HAZE val PSNR and synthetic-road val PSNR. The teacher runs live on every batch (frozen, fp16), so the student sees fresh random crops every step.
+@@ -658,7 +671,7 @@
+ except (AttributeError, TypeError):
+     scaler = torch.cuda.amp.GradScaler(enabled=USE_AMP)
+ 
+-dstate = {"step": 0, "best_psnr": -1.0, "history": []}
++dstate = {"step": 0, "best_psnr": -1.0, "history": [], "bn_frozen": False}
+ def save_ckpt(path):
+     torch.save({**dstate, "arch": STUDENT_ARCH, "preset": CFG["student"], "student": student.state_dict(),
+                 "opt": opt.state_dict(), "sched": sched.state_dict(), "scaler": scaler.state_dict()}, str(path) + ".tmp")
+@@ -674,68 +687,124 @@
+     rp = max(cands, key=lambda t: t[0])[1]
+     ck = torch.load(rp, map_location=device, weights_only=False)
+     student.load_state_dict(ck["student"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
+-    scaler.load_state_dict(ck["scaler"]); dstate.update(step=ck["step"], best_psnr=ck["best_psnr"], history=ck["history"])
++    scaler.load_state_dict(ck["scaler"]); dstate.update(step=ck["step"], best_psnr=ck["best_psnr"], history=ck["history"],
++                                                       bn_frozen=ck.get("bn_frozen", False))
+     for name in ("distill_last.pt", "distill_last.json", "student_best.pt"):
+         if (rp.parent / name).exists() and (rp.parent / name).resolve() != (CKPT_DIR / name).resolve():
+             shutil.copy(rp.parent / name, CKPT_DIR / name)
+-    print(f"RESUMED distillation at step {dstate['step']}")
++    print(f"RESUMED distillation at step {dstate['step']}" + ("  (stage 2, BatchNorm frozen)" if dstate["bn_frozen"] else ""))
+ limit = CFG["TRAIN_TIME_LIMIT_HOURS"] * 3600
++END_STEP = CFG["total_steps"] + CFG["bn_fix_steps"]
++ac = lambda: torch.autocast(device_type=device.type, dtype=torch.float16, enabled=USE_AMP)
++
++def bn_layers(net):
++    return [m for m in net.modules() if isinstance(m, nn.BatchNorm2d)]
++
++def set_train_mode():
++    student.train()
++    if dstate["bn_frozen"]:
++        for m in bn_layers(student):
++            m.eval()                      # use (and keep) the frozen running statistics
++
++def make_batch():
++    """Real/clear mix + I/O-HAZE hazy + synthetic foggy road, concatenated: ONE student forward, one set of BN stats."""
++    x = next(mix_iter).to(device, non_blocking=True)
++    ph = pc = sh = sj = None
++    parts = [x]
++    if pair_iter is not None:
++        ph, pc = next(pair_iter); ph, pc = ph.to(device, non_blocking=True), pc.to(device, non_blocking=True)
++        parts.append(ph)
++    if synth_iter is not None:
++        sj, sd = next(synth_iter); sj, sd = sj.to(device, non_blocking=True), sd.to(device, non_blocking=True)
++        with torch.no_grad():
++            sh = add_fog(to01(sj), sd.float()) * 2 - 1
++        parts.append(sh)
++    return x, ph, pc, sh, sj, torch.cat(parts)
++
++@torch.no_grad()
++def recalibrate_bn(n_batches):
++    """Exact average of BN statistics over n mixed batches (momentum=None), then freeze."""
++    for m in bn_layers(student):
++        m.reset_running_stats(); m.momentum = None
++    student.train()
++    for _ in range(n_batches):
++        xin = make_batch()[-1]
++        with ac():
++            student(xin)
++    for m in bn_layers(student):
++        m.momentum = 0.1
++    dstate["bn_frozen"] = True
++
++def log_eval(stage_end):
++    global sums, n, t_last
++    ev = evaluate(student, P_VAL, IDD_VAL_SUB); evs = evaluate(student, SYN_VAL, []); set_train_mode()
++    score = 0.5 * (ev["psnr"] + evs["psnr"]) if SYN_VAL else ev["psnr"]
++    rec = {"step": dstate["step"], "lr": opt.param_groups[0]["lr"], "bn_frozen": int(dstate["bn_frozen"]),
++           **{f"loss_{k}": v / max(n, 1) for k, v in sums.items()}, **ev,
++           "synth_psnr": evs["psnr"], "synth_ssim": evs["ssim"], "score": score}
++    dstate["history"].append(rec)
++    better = score > dstate["best_psnr"] or math.isnan(score)
++    if better:
++        dstate["best_psnr"] = score
++        torch.save({"arch": STUDENT_ARCH, "preset": CFG["student"], "step": dstate["step"], "G": student.state_dict(),
++                    "bn_frozen": dstate["bn_frozen"]}, CKPT_DIR / "student_best.pt")
++    save_ckpt(CKPT_DIR / "distill_last.pt")
++    dt = time.time() - t_last; t_last = time.time()
++    print(f"step {dstate['step']:6d}/{stage_end}{' [BN frozen]' if dstate['bn_frozen'] else ''} | "
++          f"{dt/max(n, 1)*1000:.0f} ms/step | " + " ".join(f"{k}={v/max(n, 1):.4f}" for k, v in sums.items())
++          + f" | val PSNR {ev['psnr']:.2f} SSIM {ev['ssim']:.4f} | synth-road {evs['psnr']:.2f} / {evs['ssim']:.4f}"
++          + f" | vs teacher {ev['psnr_vs_teacher']:.2f} dB" + (" ★" if better else ""))
++    sums, n = {}, 0
++
+ t_last, sums, n = time.time(), {}, 0
+ stopped = False
+-student.train()
+-while dstate["step"] < CFG["total_steps"]:
++while dstate["step"] < END_STEP:
+     if time.time() - NOTEBOOK_START > limit:
+         stopped = True; print(f"⏸ time limit at step {dstate['step']}; attach this output and rerun to resume."); break
+-    x = next(mix_iter).to(device, non_blocking=True)
+-    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float16, enabled=USE_AMP):
+-        t_out = teacher(x)[0].float()
+-    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=USE_AMP):
+-        s_out = student(x)[0]
+-        loss_t = F.l1_loss(s_out.float(), t_out) * CFG["lambda_teacher"]
++    if dstate["step"] >= CFG["total_steps"] and not dstate["bn_frozen"]:
++        print(f"--- stage 2: recalibrating BatchNorm on {CFG['bn_recal_batches']} mixed batches, then freezing it ---")
++        recalibrate_bn(CFG["bn_recal_batches"])
++        for g in opt.param_groups:
++            g["lr"] = CFG["bn_fix_lr"]
++        dstate["best_psnr"] = -1.0        # the shipped student must come from the frozen-BN stage
++        sums, n = {}, 0
++        log_eval(END_STEP)                # score right after recalibration, before any fine-tuning
++    set_train_mode()
++    stage_end = END_STEP if dstate["bn_frozen"] else CFG["total_steps"]
++    x, ph, pc, sh, sj, xin = make_batch()
++    with torch.no_grad(), ac():
++        t_all = teacher(torch.cat([x] + ([sh] if sh is not None else [])))[0].float()
++    t_out, st = t_all[:len(x)], t_all[len(x):]
++    with ac():
++        out = student(xin)[0].float()
++        k = len(x); s_out = out[:k]
++        loss_t = F.l1_loss(s_out, t_out) * CFG["lambda_teacher"]
+         loss_p = perc(s_out, t_out) * CFG["lambda_perc"] if vgg is not None else torch.zeros((), device=device)
+         loss_g = torch.zeros((), device=device)
+-        if pair_iter is not None:
+-            ph, pc = next(pair_iter); ph, pc = ph.to(device), pc.to(device)
+-            loss_g = F.l1_loss(student(ph)[0].float(), pc) * CFG["lambda_gt"]
++        if ph is not None:
++            loss_g = F.l1_loss(out[k:k + len(ph)], pc) * CFG["lambda_gt"]; k += len(ph)
+         loss_s = torch.zeros((), device=device)
+-        if synth_iter is not None:
+-            sj, sd = next(synth_iter); sj, sd = sj.to(device, non_blocking=True), sd.to(device, non_blocking=True)
+-            with torch.no_grad():
+-                sh = add_fog(to01(sj), sd.float()) * 2 - 1
+-                st = teacher(sh)[0].float()
+-            so = student(sh)[0].float()
++        if sh is not None:
++            so = out[k:]
+             loss_s = F.l1_loss(so, st) * CFG["lambda_teacher"] + F.l1_loss(so, sj) * CFG["lambda_synth_gt"]
+         loss = loss_t + loss_p + loss_g + loss_s
+     opt.zero_grad(set_to_none=True)
+-    scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
++    scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
++    if not dstate["bn_frozen"]:
++        sched.step()
+     dstate["step"] += 1; n += 1
+-    for k, v in (("teacher", loss_t), ("perc", loss_p), ("gt", loss_g), ("synth", loss_s)):
+-        sums[k] = sums.get(k, 0.0) + v.item()
++    for kk, v in (("teacher", loss_t), ("perc", loss_p), ("gt", loss_g), ("synth", loss_s)):
++        sums[kk] = sums.get(kk, 0.0) + v.item()
+     if not math.isfinite(loss.item()):
+         raise RuntimeError("loss became NaN; rerun (it resumes) with a lower CFG['lr']")
+-
+-    if dstate["step"] % CFG["eval_every"] == 0 or dstate["step"] == CFG["total_steps"]:
+-        ev = evaluate(student, P_VAL, IDD_VAL_SUB); evs = evaluate(student, SYN_VAL, []); student.train()
+-        score = 0.5 * (ev["psnr"] + evs["psnr"]) if SYN_VAL else ev["psnr"]
+-        rec = {"step": dstate["step"], "lr": opt.param_groups[0]["lr"], **{f"loss_{k}": v / n for k, v in sums.items()}, **ev,
+-               "synth_psnr": evs["psnr"], "synth_ssim": evs["ssim"], "score": score}
+-        dstate["history"].append(rec)
+-        better = score > dstate["best_psnr"] or math.isnan(score)
+-        if better:
+-            dstate["best_psnr"] = score
+-            torch.save({"arch": STUDENT_ARCH, "preset": CFG["student"], "step": dstate["step"], "G": student.state_dict()},
+-                       CKPT_DIR / "student_best.pt")
+-        save_ckpt(CKPT_DIR / "distill_last.pt")
+-        dt = time.time() - t_last; t_last = time.time()
+-        print(f"step {dstate['step']:6d}/{CFG['total_steps']} | {dt/CFG['eval_every']*1000:.0f} ms/step | "
+-              + " ".join(f"{k}={v/n:.4f}" for k, v in sums.items())
+-              + f" | val PSNR {ev['psnr']:.2f} SSIM {ev['ssim']:.4f} | synth-road {evs['psnr']:.2f} / {evs['ssim']:.4f}"
+-              + f" | vs teacher {ev['psnr_vs_teacher']:.2f} dB" + (" ★" if better else ""))
+-        sums, n = {}, 0
+-print("distillation", "paused" if stopped else "finished", "at step", dstate["step"])
++    if dstate["step"] % CFG["eval_every"] == 0 or dstate["step"] in (CFG["total_steps"], END_STEP):
++        log_eval(stage_end)
++print("distillation", "paused" if stopped else "finished", "at step", dstate["step"],
++      "(BatchNorm frozen)" if dstate["bn_frozen"] else "(BatchNorm NOT yet fixed: rerun to do stage 2)")
+ with open(WORK_DIR / "distill_log.csv", "w", newline="") as f:
+     if dstate["history"]:
+         w = csv.DictWriter(f, fieldnames=sorted({k for h in dstate["history"] for k in h})); w.writeheader(); w.writerows(dstate["history"])
++
+ ## 7. Teacher vs student on the held-out test split
+ if not (CKPT_DIR / "student_best.pt").exists():   # stopped before the first evaluation
+     torch.save({"arch": STUDENT_ARCH, "preset": CFG["student"], "step": dstate["step"], "G": student.state_dict()},

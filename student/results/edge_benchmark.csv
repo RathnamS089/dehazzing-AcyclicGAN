@@ -1,0 +1,4 @@
+file,MB,cpu_ms@360x640(4 threads),test_PSNR,test_SSIM,PSNR_vs_pytorch
+dehaze_edge_fp32.onnx,7.86,377.4,18.47,0.7565,136.3
+dehaze_edge_fp16.onnx,3.95,351.6,18.47,0.7565,72.4
+dehaze_edge_int8.onnx,2.05,353.0,15.49,0.5766,19.3

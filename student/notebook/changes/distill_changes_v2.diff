@@ -1,0 +1,334 @@
+--- distill_v1
++++ distill_v2
+@@ -1,6 +1,6 @@
+ # Dehaze-AGGAN → edge model: Hugging Face upload, distillation, ONNX / int8 export
+ 
+-Run this **after** the training notebook has finished its 150 epochs.
++Run this **after** the training notebook's phase 3 (synthetic road fog). The teacher is that run's `G_best.pt` (epoch 39, tagged `synthfog-v1`); any other `G_best.pt` attached (e.g. run 5, epoch 103) is ignored.
+ 
+ **What it does**
+ 1. Finds your trained generator (`G_best.pt`) and, if you turn it on, uploads it to a **private** Hugging Face repo with a model card built from your real metrics.
+@@ -10,7 +10,8 @@
+ 
+ **Kaggle setup**
+ - *Accelerator*: GPU T4 x1. *Internet*: On (pip installs, VGG weights for the perceptual loss, Hugging Face).
+-- *Add Input*: `asmitchatterjee/idd-aw-raw`, `rathnams/i-hazeando-hazemerged`, and **the output of your final training notebook version** (that's where `G_best.pt` lives).
++- *Add Input*: `asmitchatterjee/idd-aw-raw`, `rathnams/i-hazeando-hazemerged`, `mitanshuchakrawarty/new-idd-dataset` (clear roads: synthetic fog is added to them, exactly as in training), and **the phase-3 output of the training notebook** (that's where the epoch-39 `G_best.pt` lives).
++- *Internet* is also needed for the depth model (Depth-Anything-V2-Small) used to make the synthetic fog.
+ - *Hugging Face token* (only if uploading): create a **write** token at huggingface.co → Settings → Access Tokens, then in Kaggle *Add-ons → Secrets* add it with the label `HF_TOKEN` and tick it for this notebook. The token never appears in the notebook.
+ - Run with *Save & Run All (Commit)*. If it hits the time limit it saves `distill_last.pt`; attach this notebook's output and run again to resume.
+ # ============================== CONFIG ==============================
+@@ -51,12 +52,23 @@
+     calib_images=100,             # images used to calibrate int8
+     unpaired_cache_short=320, paired_cache_short=384, eval_short=384,
+     hazy_conditions=["FOG"], extra_clear_dirs=[],   # same as the training notebook
++    # ---- teacher: phase 3 of the training notebook ----
++    teacher_phase="synthfog-v1",  # only G_best.pt files saved by phase 3 are accepted
++    teacher_epoch=39,             # its best epoch; FAIL LOUDLY if a different one is attached (None = newest of that phase)
++    # ---- synthetic foggy roads (same recipe and same held-out roads as training phase 3) ----
++    lambda_synth_gt=1.0,          # L1 to the CLEAR road on synthetic pairs (real ground truth, not just the teacher)
++    clear_road_dir_names=["image_archive"], road_aspect=16 / 9,
++    synth_beta=(0.6, 3.0), synth_tmin=0.05, synth_A_jitter=0.03, synth_noise=0.02, synth_blur_p=0.5,
++    synth_holdout=100, synth_val_n=40,
++    depth_model="depth-anything/Depth-Anything-V2-Small-hf",
+     num_workers=4, seed=0,
+ )
+ if SMOKE:
+     STUDENT_PRESETS["small"] = (8, 1, 4)
+     CFG.update(img_size=64, batch_size=2, total_steps=6, eval_every=3, export_hw=(64, 96), calib_images=4,
+                unpaired_cache_short=80, paired_cache_short=96, eval_short=96, num_workers=0, lambda_perc=0.0,
++               teacher_epoch=(int(os.environ["DEHAZE_TEACHER_EPOCH"]) if os.environ.get("DEHAZE_TEACHER_EPOCH") else None),
++               depth_model=os.environ.get("DEHAZE_DEPTH_MODEL") or None, synth_holdout=3, synth_val_n=1,
+                TRAIN_TIME_LIMIT_HOURS=float(os.environ.get("DEHAZE_SMOKE_LIMIT_H", 10)))
+ 
+ EXPORT_DIR = WORK_DIR / "edge_export"; TEACHER_PKG = WORK_DIR / "hf_teacher"; CKPT_DIR = WORK_DIR / "distill_checkpoints"
+@@ -202,11 +214,17 @@
+     for p in INPUT_ROOT.rglob("G_best.pt"):
+         try:
+             ck = torch.load(p, map_location="cpu", weights_only=False)
+-            cands.append((ck.get("epoch", -1), p))
++            cands.append((ck.get("phase"), ck.get("epoch", -1), p))
++            print(f"  found G_best.pt: epoch {ck.get('epoch')}  phase {ck.get('phase') or 'old (runs 1-5)'}  {p}")
+         except Exception as e:
+             print("skip", p, e)
++    ok = [c for c in cands if c[0] == CFG["teacher_phase"]
++          and (CFG["teacher_epoch"] is None or c[1] == CFG["teacher_epoch"])]
++    if ok:
++        return max(ok, key=lambda t: t[1])[2]
+     if cands:
+-        return max(cands, key=lambda t: t[0])[1]
++        raise RuntimeError(f"No G_best.pt with phase={CFG['teacher_phase']} epoch={CFG['teacher_epoch']} attached "
++                           f"(found {[(ph, ep) for ph, ep, _ in cands]}). Attach the phase-3 training output.")
+     # fall back to Hugging Face (works for a private repo when HF_TOKEN is set)
+     try:
+         from huggingface_hub import hf_hub_download
+@@ -268,13 +286,18 @@
+ ---
+ # Dehaze-AGGAN (teacher)
+ 
+-Attention-guided CycleGAN generator that removes fog/haze (hazy -> clear). Trained unpaired on IDD-AW FOG plus I-HAZE / O-HAZE
+-(with a supervised L1 term on the I-HAZE / O-HAZE training pairs). Checkpoint from epoch **{TEACHER_EPOCH}**.
++Attention-guided CycleGAN generator that removes fog/haze (hazy -> clear). Trained in phases: unpaired CycleGAN on IDD-AW FOG
++plus I-HAZE / O-HAZE (with supervised L1 on the I-HAZE / O-HAZE training pairs), then fine-tuned for 40 epochs with supervised
++L1 on **synthetic foggy roads**: clear Indian road images (IDD) fogged with `I = J·t + A·(1−t)`, `t = exp(−β·depth)`, depth from
++Depth-Anything-V2-Small, fog colour measured on IDD-AW fog. Checkpoint from epoch **{TEACHER_EPOCH}** of that phase.
++
++**Known limitation:** the synthetic fog is denser than most IDD-AW "FOG" images, which are light warm haze. On those the model
++changes very little (mean pixel change ≈ 0.006) and YOLOv8 detections are unchanged; it is strongest on dense fog.
+ 
+ Architecture: ResNet generator (`ngf={TEACHER_ARCH['ngf']}`, `n_blocks={TEACHER_ARCH['n_blocks']}`) with {TEACHER_ARCH['n_masks']} attention slots
+ (the last slot is the input image), so output = softmax-weighted mix of generated content and the input.
+ 
+-## Test results (held-out I-HAZE / O-HAZE test split)
++## Test results (held-out I-HAZE / O-HAZE test split; `synth-road` = 60 held-out clear roads with synthetic fog)
+ {metrics_md or "_metrics file not found_"}
+ 
+ `psnr_hazy` / `ssim_hazy` score the untouched hazy input against ground truth, as a baseline.
+@@ -373,6 +396,112 @@
+ P_TRAIN = cache_pairs(PAIRS["train"], CFG["paired_cache_short"])
+ P_VAL, P_TEST = cache_pairs(PAIRS["val"], CFG["eval_short"]), cache_pairs(PAIRS["test"], CFG["eval_short"])
+ 
++# ---- clear roads: same discovery, resize and held-out split as the training notebook (phase 3) ----
++import torchvision.transforms.functional as TF
++def road_cached(path, short, aspect):
++    # identical cache key / resize to the training notebook, so the held-out roads are the same images
++    key = hashlib.md5(f"{path}|{short}|{None}|{aspect}".encode()).hexdigest()
++    out = CACHE_DIR / f"{key}.png"
++    if not out.exists():
++        img = Image.open(path).convert("RGB")
++        if aspect and abs(img.width / img.height - 1) < 0.01:
++            img = img.resize((round(img.height * aspect), img.height), Image.BICUBIC)
++        _resize_short(img, short).save(out)
++    return out
++ROAD_CLEAR = []
++for name in CFG["clear_road_dir_names"]:
++    for d in sorted(p for p in INPUT_ROOT.rglob(name) if p.is_dir()):
++        ROAD_CLEAR += [p for p in list_images(d) if "mask" not in p.name.lower()]
++ROAD_CLEAR = sorted(set(ROAD_CLEAR))
++with ThreadPoolExecutor(8) as ex:
++    ROAD_CACHED = sorted(set(ex.map(lambda p: road_cached(p, CFG["unpaired_cache_short"], CFG["road_aspect"]), ROAD_CLEAR)))
++SYN_HOLDOUT = random.Random(7).sample(ROAD_CACHED, min(CFG["synth_holdout"], len(ROAD_CACHED) // 4))
++_hold = set(SYN_HOLDOUT)
++SYN_TRAIN = [p for p in ROAD_CACHED if p not in _hold]
++CLEAR_C += SYN_TRAIN                     # clear roads also teach the student to leave clear scenes alone
++print(f"clear roads: {len(ROAD_CACHED)} ({len(SYN_TRAIN)} train, {len(SYN_HOLDOUT)} held out)")
++
++def depth_path(p):
++    return CACHE_DIR / f"{Path(p).stem}_depth.png"
++
++def compute_depths(paths):
++    todo = [p for p in paths if not depth_path(p).exists()]
++    if not todo:
++        return "cached"
++    if CFG["depth_model"]:
++        try:
++            from transformers import AutoModelForDepthEstimation
++            dt = torch.float16 if device.type == "cuda" else torch.float32
++            dm = AutoModelForDepthEstimation.from_pretrained(CFG["depth_model"]).to(device).eval().to(dt)
++            mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
++            for i in range(0, len(todo), 16):
++                chunk = todo[i:i + 16]; ims = [Image.open(p).convert("RGB") for p in chunk]
++                x = torch.stack([TF.normalize(TF.to_tensor(im.resize((588, 336), Image.BICUBIC)), mean, std) for im in ims])
++                with torch.no_grad():
++                    disp = dm(pixel_values=x.to(device, dt)).predicted_depth.float()
++                for p, im, d in zip(chunk, ims, disp):
++                    d = F.interpolate(d[None, None], size=(im.height, im.width), mode="bilinear", align_corners=False)[0, 0]
++                    q = torch.quantile(d.flatten()[::7], torch.tensor([0.02, 0.98], device=d.device))
++                    rel = 1 - ((d - q[0]) / (q[1] - q[0] + 1e-6)).clamp(0, 1)
++                    Image.fromarray((rel.cpu().numpy() * 255).round().astype(np.uint8)).save(depth_path(p))
++            del dm
++            return CFG["depth_model"]
++        except Exception as e:
++            print(f"  depth model failed ({type(e).__name__}: {str(e)[:200]}) -> horizon prior. Is Internet on?")
++    for p in todo:
++        w, h = Image.open(p).size
++        y = np.linspace(0, 1, h)[:, None]
++        Image.fromarray((np.repeat(np.clip(1 - (y - 0.35) / 0.65, 0, 1), w, 1) * 255).round().astype(np.uint8)).save(depth_path(p))
++    return "horizon prior (WEAK: turn Internet on)"
++t0 = time.time()
++print(f"depth maps: {compute_depths(ROAD_CACHED)} ({time.time() - t0:.0f}s)")
++_tb = []
++for p in random.Random(3).sample(ROAD_CACHED, min(50, len(ROAD_CACHED))):
++    d = np.asarray(Image.open(depth_path(p)), dtype=np.float32) / 255; k = max(1, d.shape[0] // 5)
++    _tb.append(d[:k].mean() - d[-k:].mean())
++DEPTH_FLIP = bool(np.mean(_tb) < 0)
++print(f"depth check: top-minus-bottom {np.mean(_tb):+.3f}" + (" -> INVERTED, flipping" if DEPTH_FLIP else " (ok)"))
++
++def dark_channel_map(x01, patch=15):
++    return -F.max_pool2d(-x01.min(dim=1, keepdim=True).values, patch, stride=1, padding=patch // 2)
++_al = []
++_idd_c = HAZY_C[:len(IDD_TRAIN)]
++for p in random.Random(5).sample(_idd_c, min(300, len(_idd_c))):
++    x = TF.to_tensor(Image.open(p).convert("RGB").resize((160, 120), Image.BILINEAR))[None]
++    dc = dark_channel_map(x).flatten(); idx = dc.topk(max(1, dc.numel() // 1000)).indices
++    _al.append(x.flatten(2)[0][:, idx].mean(1).numpy())
++AIRLIGHTS = torch.tensor(np.array(_al) if _al else np.array([[0.8, 0.8, 0.8]]), dtype=torch.float32)
++print(f"fog colours from {len(_al)} IDD-AW images, mean RGB {AIRLIGHTS.mean(0).numpy().round(3)}")
++
++def add_fog(J01, D, gen=None):
++    # same physics and random ranges as training phase 3
++    N, dev = J01.shape[0], J01.device
++    def r(lo, hi, *shape):
++        return torch.rand(*(shape or (N, 1, 1, 1)), generator=gen, device="cpu").to(dev) * (hi - lo) + lo
++    if DEPTH_FLIP:
++        D = 1 - D
++    beta, gamma = r(*CFG["synth_beta"]), r(0.7, 1.5)
++    patch = F.interpolate(torch.randn(N, 1, 4, 4, generator=gen).to(dev), size=J01.shape[-2:], mode="bicubic", align_corners=False)
++    t = torch.exp(-beta * (1 + 0.15 * patch).clamp(0.6, 1.4) * D.clamp(0, 1) ** gamma).clamp(min=CFG["synth_tmin"])
++    idx = torch.randint(len(AIRLIGHTS), (N,), generator=gen)
++    A = (AIRLIGHTS[idx].view(N, 3, 1, 1).to(dev) * r(0.92, 1.05) + r(-1, 1, N, 3, 1, 1) * CFG["synth_A_jitter"]).clamp(0.35, 1.0)
++    I = (J01.clamp(0, 1) ** 2.2 * t + A ** 2.2 * (1 - t)).clamp(min=1e-6) ** (1 / 2.2)
++    if float(r(0, 1, 1)) < CFG["synth_blur_p"]:
++        s = float(r(0.4, 1.2, 1)); I = TF.gaussian_blur(I, [5, 5], [s, s])
++    I = I + torch.randn(I.shape, generator=gen).to(dev) * r(0, CFG["synth_noise"])
++    return I.clamp(0, 1)
++
++_g = torch.Generator().manual_seed(123)       # same seed and order as training -> same held-out fog
++SYN_PAIRS = []
++for i, p in enumerate(SYN_HOLDOUT):
++    J = TF.to_tensor(Image.open(p).convert("RGB"))[None]; D = TF.to_tensor(Image.open(depth_path(p)).convert("L"))[None]
++    I = add_fog(J, D, gen=_g)
++    hp = CACHE_DIR / f"synfog_{i:03d}_{Path(p).stem}.png"
++    Image.fromarray((I[0].permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)).save(hp)
++    SYN_PAIRS.append((hp, p, "synth-road"))
++SYN_VAL, SYN_TEST = SYN_PAIRS[:CFG["synth_val_n"]], SYN_PAIRS[CFG["synth_val_n"]:]
++print(f"synthetic road pairs: val {len(SYN_VAL)}  test {len(SYN_TEST)}")
++
+ NORM = transforms.Normalize((0.5,) * 3, (0.5,) * 3)
+ class MixDataset(Dataset):
+     def __init__(self, hazy, clear, size, length, clear_frac):
+@@ -400,6 +529,25 @@
+         tt = transforms.functional.to_tensor
+         return NORM(tt(h)), NORM(tt(c))
+ 
++class SynthDataset(Dataset):
++    # aligned random crops of a clear road and its depth map; fog is added on the GPU each step
++    def __init__(self, paths, size, length):
++        self.paths, self.size, self.length = paths, size, length
++    def __len__(self):
++        return self.length
++    def __getitem__(self, i):
++        p = random.choice(self.paths)
++        j, d = Image.open(p).convert("RGB"), Image.open(depth_path(p)).convert("L")
++        s = self.size
++        if j.width < s or j.height < s:
++            pad = (0, 0, max(0, s - j.width), max(0, s - j.height))
++            j, d = TF.pad(j, pad, padding_mode="reflect"), TF.pad(d, pad, padding_mode="reflect")
++        x0, y0 = random.randint(0, j.width - s), random.randint(0, j.height - s)
++        j, d = j.crop((x0, y0, x0 + s, y0 + s)), d.crop((x0, y0, x0 + s, y0 + s))
++        if random.random() < 0.5:
++            j, d = j.transpose(Image.FLIP_LEFT_RIGHT), d.transpose(Image.FLIP_LEFT_RIGHT)
++        return NORM(TF.to_tensor(j)), TF.to_tensor(d)
++
+ def worker_init(_):
+     s = torch.initial_seed() % 2**32; random.seed(s); np.random.seed(s)
+ def infinite(loader):
+@@ -415,6 +563,9 @@
+ if CFG["lambda_gt"] > 0 and P_TRAIN:
+     kw_p = dict(kw, batch_size=max(1, BS // 2))
+     pair_iter = infinite(DataLoader(PairedDataset(P_TRAIN, CFG["img_size"], 1000 * BS), **kw_p))
++synth_iter = None
++if SYN_TRAIN:
++    synth_iter = infinite(DataLoader(SynthDataset(SYN_TRAIN, CFG["img_size"], 1000 * BS), **dict(kw, batch_size=max(1, BS // 2))))
+ ## 5. Metrics and model statistics
+ def to01(x):
+     return (x.float() * 0.5 + 0.5).clamp(0, 1)
+@@ -479,7 +630,9 @@
+ print(f"teacher: {n_params(teacher)/1e6:.2f}M params, {gmacs(teacher, CFG['export_hw']):.1f} GMACs @ {CFG['export_hw']}")
+ ## 6. Distill: train the student to copy the teacher
+ 
+-Loss = L1(student, teacher) + 0.1 × VGG perceptual(student, teacher) + L1(student, ground truth) on I/O-HAZE pairs. The teacher runs live on every batch (frozen, fp16), so the student sees fresh random crops every step.
++Loss = L1(student, teacher) + 0.1 × VGG perceptual(student, teacher) + L1(student, ground truth) on I/O-HAZE pairs
+++ on **synthetic foggy roads** (fog added on the fly, same recipe as training): L1(student, teacher) + L1(student, clear road).
++The best student = highest mean of I/O-HAZE val PSNR and synthetic-road val PSNR. The teacher runs live on every batch (frozen, fp16), so the student sees fresh random crops every step.
+ ngf, nb, nm = STUDENT_PRESETS[CFG["student"]]
+ STUDENT_ARCH = {"ngf": ngf, "n_blocks": nb, "n_masks": nm}
+ student = EdgeDehazeGenerator(ngf, nb, nm).to(device)
+@@ -544,29 +697,40 @@
+         if pair_iter is not None:
+             ph, pc = next(pair_iter); ph, pc = ph.to(device), pc.to(device)
+             loss_g = F.l1_loss(student(ph)[0].float(), pc) * CFG["lambda_gt"]
+-        loss = loss_t + loss_p + loss_g
++        loss_s = torch.zeros((), device=device)
++        if synth_iter is not None:
++            sj, sd = next(synth_iter); sj, sd = sj.to(device, non_blocking=True), sd.to(device, non_blocking=True)
++            with torch.no_grad():
++                sh = add_fog(to01(sj), sd.float()) * 2 - 1
++                st = teacher(sh)[0].float()
++            so = student(sh)[0].float()
++            loss_s = F.l1_loss(so, st) * CFG["lambda_teacher"] + F.l1_loss(so, sj) * CFG["lambda_synth_gt"]
++        loss = loss_t + loss_p + loss_g + loss_s
+     opt.zero_grad(set_to_none=True)
+     scaler.scale(loss).backward(); scaler.step(opt); scaler.update(); sched.step()
+     dstate["step"] += 1; n += 1
+-    for k, v in (("teacher", loss_t), ("perc", loss_p), ("gt", loss_g)):
++    for k, v in (("teacher", loss_t), ("perc", loss_p), ("gt", loss_g), ("synth", loss_s)):
+         sums[k] = sums.get(k, 0.0) + v.item()
+     if not math.isfinite(loss.item()):
+         raise RuntimeError("loss became NaN; rerun (it resumes) with a lower CFG['lr']")
+ 
+     if dstate["step"] % CFG["eval_every"] == 0 or dstate["step"] == CFG["total_steps"]:
+-        ev = evaluate(student, P_VAL, IDD_VAL_SUB); student.train()
+-        rec = {"step": dstate["step"], "lr": opt.param_groups[0]["lr"], **{f"loss_{k}": v / n for k, v in sums.items()}, **ev}
++        ev = evaluate(student, P_VAL, IDD_VAL_SUB); evs = evaluate(student, SYN_VAL, []); student.train()
++        score = 0.5 * (ev["psnr"] + evs["psnr"]) if SYN_VAL else ev["psnr"]
++        rec = {"step": dstate["step"], "lr": opt.param_groups[0]["lr"], **{f"loss_{k}": v / n for k, v in sums.items()}, **ev,
++               "synth_psnr": evs["psnr"], "synth_ssim": evs["ssim"], "score": score}
+         dstate["history"].append(rec)
+-        better = ev["psnr"] > dstate["best_psnr"] or math.isnan(ev["psnr"])
++        better = score > dstate["best_psnr"] or math.isnan(score)
+         if better:
+-            dstate["best_psnr"] = ev["psnr"]
++            dstate["best_psnr"] = score
+             torch.save({"arch": STUDENT_ARCH, "preset": CFG["student"], "step": dstate["step"], "G": student.state_dict()},
+                        CKPT_DIR / "student_best.pt")
+         save_ckpt(CKPT_DIR / "distill_last.pt")
+         dt = time.time() - t_last; t_last = time.time()
+         print(f"step {dstate['step']:6d}/{CFG['total_steps']} | {dt/CFG['eval_every']*1000:.0f} ms/step | "
+               + " ".join(f"{k}={v/n:.4f}" for k, v in sums.items())
+-              + f" | val PSNR {ev['psnr']:.2f} SSIM {ev['ssim']:.4f} | vs teacher {ev['psnr_vs_teacher']:.2f} dB" + (" ★" if better else ""))
++              + f" | val PSNR {ev['psnr']:.2f} SSIM {ev['ssim']:.4f} | synth-road {evs['psnr']:.2f} / {evs['ssim']:.4f}"
++              + f" | vs teacher {ev['psnr_vs_teacher']:.2f} dB" + (" ★" if better else ""))
+         sums, n = {}, 0
+ print("distillation", "paused" if stopped else "finished", "at step", dstate["step"])
+ with open(WORK_DIR / "distill_log.csv", "w", newline="") as f:
+@@ -593,16 +757,18 @@
+ cmp_rows = []
+ for name, net in (("teacher", teacher), ("student", student)):
+     ev = evaluate(net, P_TEST, IDD_VAL_C[:100] if name == "student" else [])
++    evs = evaluate(net, SYN_TEST, [])
+     cmp_rows.append({"model": name, "params_M": round(n_params(net) / 1e6, 3), "GMACs": round(gmacs(net, hw), 2),
+                      f"{device.type}_ms@{hw[0]}x{hw[1]}": round(gpu_ms(net, hw), 1),
+                      "test_PSNR": round(ev["psnr"], 2), "test_SSIM": round(ev["ssim"], 4),
++                     "synth_road_PSNR": round(evs["psnr"], 2), "synth_road_SSIM": round(evs["ssim"], 4),
+                      "PSNR_vs_teacher_IDD": round(ev["psnr_vs_teacher"], 2) if name == "student" else ""})
+ import pandas as pd
+ cmp_df = pd.DataFrame(cmp_rows); print(cmp_df.to_string(index=False))
+ cmp_df.to_csv(EXPORT_DIR / "teacher_vs_student.csv", index=False)
+ 
+ # visual check: hazy | teacher | student
+-show = [h for h, _, _ in P_TEST[:2]] + IDD_VAL_C[:3]
++show = [h for h, _, _ in P_TEST[:2]] + [h for h, _, _ in SYN_TEST[:2]] + IDD_VAL_C[:3]
+ tiles = []
+ for p in show:
+     x = load_tensor(p, size_hw=hw)
+@@ -678,7 +844,9 @@
+ 
+ # int8 (static, QDQ, per-channel) calibrated on real IDD-AW fog images
+ from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantFormat, QuantType
+-calib_paths = (IDD_VAL_C + HAZY_C)[: CFG["calib_images"]]
++# int8 ranges calibrated on BOTH real IDD-AW fog and synthetic dense road fog (half each)
++_nc = CFG["calib_images"]
++calib_paths = (IDD_VAL_C[: _nc // 2] + [h for h, _, _ in SYN_PAIRS][: _nc - _nc // 2] + HAZY_C)[:_nc]
+ class Calib(CalibrationDataReader):
+     def __init__(self, paths):
+         self.it = iter(paths)
+@@ -765,7 +933,7 @@
+ `EdgeDehazeGenerator(ngf={ngf}, n_blocks={nb}, n_masks={nm})`: BatchNorm folded into convs, zero padding,
+ nearest-upsample decoder, 4-D tensors only.
+ 
+-## Teacher vs student (held-out I-HAZE / O-HAZE test split)
++## Teacher vs student (held-out I-HAZE / O-HAZE test split, and 60 held-out clear roads with synthetic fog)
+ {df_md(cmp_df)}
+ 
+ ## Exported files (CPU, ONNX Runtime, 4 threads, on Kaggle; measure on your own device)

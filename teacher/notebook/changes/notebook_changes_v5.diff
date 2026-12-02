@@ -1,0 +1,368 @@
+--- build_nb_v4.py	2026-11-29 19:36:52
++++ build_nb.py	2026-11-30 19:45:46
+@@ -74,8 +74,8 @@
+     # Haze loss v2. Session 2's loss used the patch MINIMUM, which the model gamed by planting one dark (magenta)
+     # pixel per 15x15 patch. v2 uses the patch AVERAGE of the per-pixel RGB minimum: only darkening most pixels
+     # (= removing the grey airlight) lowers it, a few dots barely move it.
+-    lambda_dcp=1.0,
+-    dcp_sky_threshold=0.92,   # pixels whose INPUT dark channel is above this (bright sky / glare) are ignored by it
++    lambda_dcp=0.5,           # was 1.0: run 4 showed it drives invented content into foggy sky (see lambda_struct)
++    dcp_sky_threshold=0.85,   # was 0.92: pinkish fog-sky sat just under 0.92 and got "dehazed" into a yellow band
+     lambda_speck=10.0,        # penalty on isolated pixels darker than their 3x3 neighbourhood median
+     # Keep penalty v2 (logit margin). In run 3 the copy-input slot was saturated at 1.0000 on every IDD-AW pixel,
+     # so softmax passed ~1e-8 of every gradient (haze, GAN, keep) -> nothing changed for 26 epochs. v2 penalises the
+@@ -84,9 +84,31 @@
+     keep_max=0.7,             # allowed copy weight per pixel (margin limit = log(0.7/0.3) = 0.85)
+     d_lr_mult=0.5,            # discriminator LR = 0.5 x generator LR (it was winning too easily: loss_D ~0.02)
+     real_label=0.9,           # one-sided label smoothing for the discriminator
+-    score_haze_weight=0.05,   # best checkpoint = val PSNR + 0.05 * robust IDD-AW haze reduction %
+-    resume_max_epoch=77,      # rerun of phase 2: resume from the epoch-77 checkpoint even if later ones are attached
+-                              # (set to None to resume from the newest checkpoint found)
++    # Colour-cast loss. The (soft) dark channel is the per-pixel MIN of R,G,B, so lowering ONE channel lowers it:
++    # grey (0.7,0.7,0.7) -> magenta (0.7,0.1,0.7) would score as "86% haze removed". Haze removal with a grey
++    # airlight only scales a pixel's existing chroma (J - A = (I - A)/t), so chroma that points in a NEW direction
++    # (e.g. magenta on a grey road) is penalised. Measured on 8x8 patches, above a small tolerance.
++    lambda_cast=10.0,
++    cast_tol=0.02,
++    # Structure loss (run 4: fake skylines / buildings / checkerboard drawn into empty foggy sky). With a smooth
++    # transmission t, a dehazed image is LOCALLY an affine map of the hazy one (J = I/t - A(1-t)/t), so in each 7x7
++    # window the output's variance must be explained by a linear fit to the input's. Unexplained variance =
++    # invented texture. Measured on run-4 samples: good I-HAZE/O-HAZE dehazing 0.35-0.8e-3, broken IDD-AW outputs
++    # (fake skylines, checkerboard) 3-6.5e-3. Tolerance sits above the good ones.
++    lambda_struct=100.0,
++    struct_tol=5e-4,
++    score_haze_weight=0.05,   # best checkpoint = val PSNR + min(0.05 * robust IDD-AW haze reduction %, score_haze_cap)
++    score_haze_cap=1.0,       # haze can add at most +1.0 to the score, so it can't hide a >1 dB PSNR loss
++                              # (G_best_psnr.pt is also kept: best pure val PSNR)
++    # Resume: pick the checkpoint whose epoch == resume_expect_epoch and FAIL LOUDLY if there is none.
++    # 77 = this rerun of phase 2 from upload_checkpoints. NEXT session: set it to the epoch this run printed at
++    # the end ("Done: epoch N"), or None to take the newest checkpoint found (then check the RESUMED line).
++    resume_expect_epoch=77,
++    # Diagnostic window: stop training early (and still run the final eval) if, for diag_epochs epochs in a row,
++    # IDD-AW outputs are unchanged (mean change < stuck_change) or show a colour cast / heavy darkening.
++    auto_stop=True,
++    diag_epochs=3,
++    stuck_change=0.003,
+     pool_size=50,
+     use_amp=None,             # None = auto (on for T4/V100/A100, off for P100)
+     num_workers=4,
+@@ -102,7 +124,9 @@
+                ngf=8, n_blocks=2, n_masks=4, ndf=8, decay_start_epoch=1,
+                steps_per_epoch=3, batch_size=2, num_workers=0, val_iddaw_images=4, sample_every=1,
+                total_epochs=int(os.environ.get("DEHAZE_SMOKE_EPOCHS", 3)),
+-               TRAIN_TIME_LIMIT_HOURS=float(os.environ.get("DEHAZE_SMOKE_LIMIT_H", 11)))
++               TRAIN_TIME_LIMIT_HOURS=float(os.environ.get("DEHAZE_SMOKE_LIMIT_H", 11)),
++               resume_expect_epoch=(int(os.environ["DEHAZE_EXPECT"]) if os.environ.get("DEHAZE_EXPECT") else None),
++               stuck_change=float(os.environ.get("DEHAZE_STUCK", 0.003)))
+ 
+ print(json.dumps(CFG, indent=1))
+ ''')
+@@ -311,7 +335,30 @@
+     """How much darker each pixel's RGB-min is than its 3x3 neighbourhood median (isolated dark dots light up)."""
+     m = x01.min(dim=1, keepdim=True).values
+     return F.relu(median3(m) - m)
++
++def cast_map(in01, out01, k=8):
++    """Off-axis chroma of the output on kxk patches: chroma of the output that is NOT a (non-negative) scaling of the
++    input's chroma. Grey input -> any tint counts; coloured input -> more saturation is free, hue changes are not."""
++    ci = F.avg_pool2d(in01 - in01.mean(1, keepdim=True), k)
++    co = F.avg_pool2d(out01 - out01.mean(1, keepdim=True), k)
++    a = ((co * ci).sum(1, keepdim=True) / (ci.pow(2).sum(1, keepdim=True) + 1e-4)).clamp(0, 4)
++    return (co - a * ci).norm(dim=1)
++
++def _box(x, k):
++    return F.avg_pool2d(x, k, 1, k // 2, count_include_pad=False)
++
++def new_texture(in01, out01, k=7, eps=1e-4):
++    """Per-pixel variance of the output luma NOT explained by a local affine map of the input luma (guided filter)."""
++    x = 0.299 * in01[:, 0:1] + 0.587 * in01[:, 1:2] + 0.114 * in01[:, 2:3]
++    y = 0.299 * out01[:, 0:1] + 0.587 * out01[:, 1:2] + 0.114 * out01[:, 2:3]
++    mx, my = _box(x, k), _box(y, k)
++    vx = (_box(x * x, k) - mx * mx).clamp(min=0); vy = (_box(y * y, k) - my * my).clamp(min=0)
++    cxy = _box(x * y, k) - mx * my
++    return (vy - cxy * cxy / (vx + eps)).clamp(min=0)
+ 
++def luminance(x01):
++    return 0.299 * x01[:, 0] + 0.587 * x01[:, 1] + 0.114 * x01[:, 2]
++
+ # Target for the haze loss = typical (non-sky) soft dark channel of the CLEAR road images, measured, not guessed
+ _ref = [transforms.functional.to_tensor(Image.open(p).convert("RGB")).unsqueeze(0)
+         for p in random.Random(1).sample(B_CACHED, min(200, len(B_CACHED)))]
+@@ -562,16 +609,30 @@
+ @torch.no_grad()
+ def eval_noref(gen, paths):
+     dcp_in, dcp_out, con_in, con_out, sp_in, sp_out, change = [], [], [], [], [], [], []
++    cast, tex, chan, clip_in, clip_out, lum_in, lum_out, keeps = [], [], [], [], [], [], [], []
+     for p in paths:
+-        x = load_tensor(p).to(device); out, _ = dehaze(gen, x)
++        x = load_tensor(p).to(device); out, attn = dehaze(gen, x)
+         x01, o01 = to01(x), to01(out)
+         dcp_in.append(dark_channel(x01)); dcp_out.append(dark_channel(o01))
+         con_in.append(rms_contrast(x01)); con_out.append(rms_contrast(o01))
+         sp_in.append(speck_rate(x01)); sp_out.append(speck_rate(o01))
+         change.append((o01 - x01).abs().mean().item())
++        cast.append(cast_map(x01, o01).mean().item() * 100)
++        tex.append(new_texture(x01, o01).mean().item() * 1e3)
++        chan.append((o01 - x01).mean(dim=(0, 2, 3)).cpu().numpy())
++        clip_in.append(((x01 <= 0.002) | (x01 >= 0.998)).float().mean().item() * 100)
++        clip_out.append(((o01 <= 0.002) | (o01 >= 0.998)).float().mean().item() * 100)
++        lum_in.append(luminance(x01).mean().item()); lum_out.append(luminance(o01).mean().item())
++        keeps.append(attn[:, -1].flatten()[::17].float().cpu())        # subsample copy-slot weights
+     if not paths:
+         return {}
+-    return {"dcp_in": float(np.mean(dcp_in)), "dcp_out": float(np.mean(dcp_out)),
++    kp = torch.cat(keeps).numpy(); ch = np.mean(chan, axis=0)
++    return {"cast_%": float(np.mean(cast)), "newtex": float(np.mean(tex)), "chan_change_rgb": [float(v) for v in ch],
++            "clip_in_%": float(np.mean(clip_in)), "clip_out_%": float(np.mean(clip_out)),
++            "lum_ratio": float(np.mean(lum_out) / max(np.mean(lum_in), 1e-6)),
++            "keep_p10": float(np.percentile(kp, 10)), "keep_p50": float(np.percentile(kp, 50)),
++            "keep_p90": float(np.percentile(kp, 90)), "keep_gt099_%": float((kp > 0.99).mean() * 100),
++            "dcp_in": float(np.mean(dcp_in)), "dcp_out": float(np.mean(dcp_out)),
+             "haze_reduction_%": 100 * (1 - np.mean(dcp_out) / max(np.mean(dcp_in), 1e-6)),
+             "contrast_in": float(np.mean(con_in)), "contrast_out": float(np.mean(con_out)),
+             "speck_in_%": float(np.mean(sp_in)), "speck_out_%": float(np.mean(sp_out)),
+@@ -607,12 +668,13 @@
+ 
+ ARCH = {k: CFG[k] for k in ("ngf", "n_blocks", "n_masks", "ndf")}
+ BEST_KEY = "psnr+robusthaze"   # what best.pt is chosen by
+-state = {"epoch": 0, "best_psnr": -1e9, "history": [], "best_key": BEST_KEY}   # best_psnr holds the best SCORE
++state = {"epoch": 0, "best_psnr": -1e9, "history": [], "best_key": BEST_KEY,   # best_psnr holds the best SCORE
++         "best_val_psnr": -1e9}                                                 # pure paired val PSNR
+ 
+ def save_checkpoint(path):
+     tmp = Path(str(path) + ".tmp")
+     torch.save({"epoch": state["epoch"], "best_psnr": state["best_psnr"], "history": state["history"],
+-                "best_key": state["best_key"],
++                "best_key": state["best_key"], "best_val_psnr": state["best_val_psnr"],
+                 "arch": ARCH, "cfg": CFG,
+                 "G": G.state_dict(), "F": Fg.state_dict(), "D_A": D_A.state_dict(), "D_B": D_B.state_dict(),
+                 "opt_G": opt_G.state_dict(), "opt_D": opt_D.state_dict(),
+@@ -625,19 +687,29 @@
+ def save_generator(path):
+     torch.save({"arch": ARCH, "epoch": state["epoch"], "G": G.state_dict()}, path)
+ 
++def _ckpt_epoch(p):
++    meta = Path(str(p).replace(".pt", ".json"))
++    if meta.exists():
++        return int(json.load(open(meta))["epoch"])
++    return int(torch.load(p, map_location="cpu", weights_only=False)["epoch"])   # no sidecar: read the file itself
++
+ def find_resume():
+-    """Newest last.pt in /kaggle/working or in an attached previous-version output."""
++    """last.pt in /kaggle/working or an attached input. With resume_expect_epoch set, ONLY that epoch is accepted."""
+     cands = []
+     for p in list(CKPT_DIR.glob("last.pt")) + list(INPUT_ROOT.rglob("last.pt")):
+-        if not p.is_file():
+-            continue
+-        meta = Path(str(p).replace(".pt", ".json"))
+-        ep = json.load(open(meta))["epoch"] if meta.exists() else -1
+-        if CFG["resume_max_epoch"] is not None and ep > CFG["resume_max_epoch"]:
+-            print(f"  skipping {p} (epoch {ep} > resume_max_epoch {CFG['resume_max_epoch']})")
+-            continue
+-        cands.append((ep, p))
+-    return max(cands, key=lambda t: t[0])[1] if cands else None
++        if p.is_file():
++            cands.append((_ckpt_epoch(p), p))
++    for ep, p in sorted(cands):
++        print(f"  found checkpoint: epoch {ep:3d}  {p}")
++    want = CFG["resume_expect_epoch"]
++    if want is None:
++        return max(cands, key=lambda t: t[0])[1] if cands else None
++    match = [p for ep, p in cands if ep == want]
++    if not match:
++        raise RuntimeError(f"resume_expect_epoch={want} but no attached last.pt has that epoch "
++                           f"(found {sorted(ep for ep, _ in cands)}). Attach the right checkpoint, or set "
++                           f"CFG['resume_expect_epoch'] to one of these / None. Not starting from scratch silently.")
++    return match[0]
+ 
+ resume = find_resume()
+ if resume is not None:
+@@ -648,9 +720,10 @@
+     opt_G.load_state_dict(ck["opt_G"]); opt_D.load_state_dict(ck["opt_D"])
+     sched_G.load_state_dict(ck["sched_G"]); sched_D.load_state_dict(ck["sched_D"])
+     scaler_G.load_state_dict(ck["scaler_G"]); scaler_D.load_state_dict(ck["scaler_D"])
+-    state.update(epoch=ck["epoch"], best_psnr=ck["best_psnr"], history=ck["history"])
++    state.update(epoch=ck["epoch"], best_psnr=ck["best_psnr"], history=ck["history"],
++                 best_val_psnr=ck.get("best_val_psnr", -1e9))
+     # copy checkpoints into this run's output so the next session can resume from it
+-    for name in ("last.pt", "last.json", "best.pt", "best.json", "G_best.pt"):
++    for name in ("last.pt", "last.json", "best.pt", "best.json", "G_best.pt", "G_best_psnr.pt"):
+         src = resume.parent / name
+         if src.exists() and src.resolve() != (CKPT_DIR / name).resolve():
+             shutil.copy(src, CKPT_DIR / name)
+@@ -676,7 +749,7 @@
+ md(r"""
+ ## 6. Train
+ 
+-Per step: CycleGAN (adversarial + cycle + identity) on unpaired hazy/clear crops, a supervised L1 term on aligned I-HAZE/O-HAZE pairs, a **smooth** dark-channel haze loss (patch average, sky ignored), a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), and a slower, label-smoothed discriminator. `best.pt` = highest val PSNR + 0.05 × robust IDD-AW haze reduction %, and the haze term only counts if the speck rate stays near the input's. Every epoch: val PSNR/SSIM + IDD-AW haze density; `last.pt` saved every epoch, `best.pt` when val PSNR improves. Stops cleanly before the Kaggle time limit.
++Per step: CycleGAN (adversarial + cycle + identity) on unpaired hazy/clear crops, a supervised L1 term on aligned I-HAZE/O-HAZE pairs, a **smooth** dark-channel haze loss (patch average, sky ignored), a **speck** penalty (isolated dark pixels), a **keep** penalty (stops G from just copying hazy inputs), and a slower, label-smoothed discriminator. a **colour-cast** penalty (stops "haze removal" by tinting), a **structure** penalty (output must be a local affine map of the input, so no invented skylines / checkerboards), `best.pt` = val PSNR + min(0.05 × robust IDD-AW haze reduction %, 1.0), with the bonus only counted when specks, cast and brightness stay sane; `G_best_psnr.pt` = best pure val PSNR. The starting model is scored before the first update, and training auto-stops if IDD-AW outputs stay unchanged or tinted for 3 epochs. Every epoch: val PSNR/SSIM + IDD-AW haze density; `last.pt` saved every epoch, `best.pt` when val PSNR improves. Stops cleanly before the Kaggle time limit.
+ """)
+ 
+ code(r'''
+@@ -718,6 +791,34 @@
+ epoch_times = []
+ stopped_for_time = False
+ start_epoch = state["epoch"]
++
++def guards(nr, base):
++    """True if the IDD-AW output has no new specks, no new colour cast and is not heavily darkened."""
++    if not nr:
++        return False, "no IDD-AW val"
++    bad = []
++    if nr["speck_out_%"] > 2 * nr["speck_in_%"] + 0.05: bad.append("SPECKS")
++    if nr["cast_%"] > base["cast_%"] + 1.0:              bad.append("CAST")
++    if nr["newtex"] > 2 * base["newtex"] + 0.5:          bad.append("INVENTED")
++    if nr["lum_ratio"] < 0.5:                            bad.append("DARK")
++    return not bad, "+".join(bad)
++
++def fmt_nr(nr):
++    r, g, b = nr["chan_change_rgb"]
++    return (f"haze {nr['haze_reduction_%']:+.1f}% change {nr['mean_change']:.6f} (RGB {r:+.4f} {g:+.4f} {b:+.4f}) "
++            f"cast {nr['cast_%']:.2f}% invented {nr['newtex']:.3f} lum x{nr['lum_ratio']:.3f} clip {nr['clip_in_%']:.2f}->{nr['clip_out_%']:.2f}% "
++            f"specks {nr['speck_in_%']:.2f}->{nr['speck_out_%']:.2f}% | copy weight p10/50/90 "
++            f"{nr['keep_p10']:.3f}/{nr['keep_p50']:.3f}/{nr['keep_p90']:.3f} (>0.99: {nr['keep_gt099_%']:.1f}%)")
++
++# Before any update: score the starting model on the same fixed images, so every epoch below can be compared to it
++val0 = eval_paired(G, P_VAL); nr0 = eval_noref(G, IDD_VAL_SUBSET)
++print(f"BASELINE @ epoch {start_epoch} (before training): val PSNR {val0['all']['psnr']:.3f}"
++      + "".join(f"  {s} {r['psnr']:.2f} (hazy input {r['psnr_in']:.2f})" for s, r in val0.items() if s != "all"))
++if nr0:
++    print("  IDD-AW: " + fmt_nr(nr0))
++CAST_BASE = {"cast_%": nr0["cast_%"] if nr0 else 0.0, "newtex": nr0["newtex"] if nr0 else 0.0}
++bad_streak = 0
++stopped_reason = None
+ print(f"Training epochs {start_epoch + 1}..{CFG['total_epochs']}  ({CFG['steps_per_epoch']} steps x batch {BS})")
+ 
+ for epoch in range(start_epoch, CFG["total_epochs"]):
+@@ -764,6 +865,12 @@
+             loss_speck = torch.zeros((), device=device)
+             if CFG["lambda_speck"] > 0:
+                 loss_speck = F.relu(speck_map(fb01) - 0.05).mean() * CFG["lambda_speck"]
++            loss_cast = torch.zeros((), device=device)
++            if CFG["lambda_cast"] > 0:
++                loss_cast = F.relu(cast_map(to01(real_A).float(), fb01.float()) - CFG["cast_tol"]).mean() * CFG["lambda_cast"]
++            loss_struct = torch.zeros((), device=device)
++            if CFG["lambda_struct"] > 0:
++                loss_struct = F.relu(new_texture(to01(real_A).float(), fb01.float()) - CFG["struct_tol"]).mean() * CFG["lambda_struct"]
+             margin = logits_A[:, -1] - torch.logsumexp(logits_A[:, :-1], dim=1)    # copy-slot log-odds per pixel
+             m0 = math.log(CFG["keep_max"] / (1 - CFG["keep_max"]))
+             loss_keep = F.relu(margin - m0).mean() * CFG["lambda_keep"]             # linear: never saturates
+@@ -773,7 +880,7 @@
+                 pbatch = next(paired_iter)
+                 ph, pc = pbatch["A"].to(device, non_blocking=True), pbatch["B"].to(device, non_blocking=True)
+                 loss_pair = (l1(G(ph)[0], pc) + l1(Fg(pc)[0], ph)) * CFG["lambda_paired"]
+-            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_dcp + loss_speck + loss_keep
++            loss_G = loss_gan + loss_cyc + loss_idt + loss_tv + loss_pair + loss_dcp + loss_speck + loss_cast + loss_struct + loss_keep
+         scaler_G.scale(loss_G).backward()
+         scaler_G.step(opt_G); scaler_G.update()
+ 
+@@ -790,7 +897,7 @@
+         scaler_D.step(opt_D); scaler_D.update()
+ 
+         for k, v in (("G", loss_G), ("gan", loss_gan), ("cyc", loss_cyc), ("idt", loss_idt),
+-                     ("pair", loss_pair), ("dcp", loss_dcp), ("speck", loss_speck), ("keep", loss_keep),
++                     ("pair", loss_pair), ("dcp", loss_dcp), ("speck", loss_speck), ("cast", loss_cast), ("struct", loss_struct), ("keep", loss_keep),
+                      ("keepfrac", keep), ("D", loss_D)):
+             sums[k] = sums.get(k, 0.0) + float(v.detach())
+         if not math.isfinite(loss_G.item()) or not math.isfinite(loss_D.item()):
+@@ -815,21 +922,30 @@
+            **{f"val_ssim_{s}": r["ssim"] for s, r in val.items() if s != "all"},
+            **({"idd_dcp_out": nr["dcp_out"], "idd_dcp_in": nr["dcp_in"], "idd_haze_red_%": nr["haze_reduction_%"],
+                "idd_speck_in_%": nr["speck_in_%"], "idd_speck_out_%": nr["speck_out_%"],
+-               "idd_mean_change": nr["mean_change"]} if nr else {})}
++               "idd_mean_change": nr["mean_change"], "idd_cast_%": nr["cast_%"], "idd_newtex": nr["newtex"], "idd_lum_ratio": nr["lum_ratio"],
++               "idd_clip_out_%": nr["clip_out_%"], "idd_keep_p50": nr["keep_p50"], "idd_keep_p90": nr["keep_p90"],
++               "idd_keep_gt099_%": nr["keep_gt099_%"],
++               **{f"idd_change_{c}": v for c, v in zip("rgb", nr["chan_change_rgb"])}} if nr else {})}
+     state["history"].append(rec)
+ 
+-    # the haze term only counts if the output is not full of planted dark specks
+-    specks_ok = bool(nr) and nr["speck_out_%"] <= 2 * nr["speck_in_%"] + 0.05
+-    score = val["all"]["psnr"] + (CFG["score_haze_weight"] * nr["haze_reduction_%"] if specks_ok else 0.0)
+-    rec["score"] = score
++    # the haze bonus only counts if there are no new specks / colour cast / heavy darkening, and is capped
++    ok, why = guards(nr, CAST_BASE)
++    bonus = min(CFG["score_haze_weight"] * max(nr["haze_reduction_%"], 0.0), CFG["score_haze_cap"]) if ok else 0.0
++    score = val["all"]["psnr"] + bonus
++    rec["score"] = score; rec["guards_ok"] = int(ok)
+     improved = score > state["best_psnr"]
+     if improved:
+         state["best_psnr"] = score
++    psnr_improved = val["all"]["psnr"] > state["best_val_psnr"]
++    if psnr_improved:
++        state["best_val_psnr"] = val["all"]["psnr"]
+     save_checkpoint(CKPT_DIR / "last.pt")
+     if improved:
+         shutil.copy(CKPT_DIR / "last.pt", CKPT_DIR / "best.pt")
+         shutil.copy(CKPT_DIR / "last.json", CKPT_DIR / "best.json")
+         save_generator(CKPT_DIR / "G_best.pt")
++    if psnr_improved:
++        save_generator(CKPT_DIR / "G_best_psnr.pt")
+     if (epoch + 1) % CFG["sample_every"] == 0 or epoch == start_epoch:
+         save_samples(epoch + 1)
+     write_log()
+@@ -837,15 +953,19 @@
+     epoch_times.append(time.time() - t0)
+     msg = (f"Epoch {epoch+1:3d}/{CFG['total_epochs']} | {epoch_times[-1]/60:5.1f} min | "
+            f"G {rec['loss_G']:.3f} D {rec['loss_D']:.3f} | val PSNR {val['all']['psnr']:.2f} SSIM {val['all']['ssim']:.4f}")
++    print(msg + f" | score {score:.2f}" + (" ★ best" if improved else "") + (" (best PSNR)" if psnr_improved else ""))
+     if nr:
+-        msg += (f" | IDD haze reduction {nr['haze_reduction_%']:+.0f}% change {nr['mean_change']:.3f}"
+-                f" specks {nr['speck_in_%']:.2f}->{nr['speck_out_%']:.2f}%" + ("" if specks_ok else " (SPECKS: haze ignored)"))
+-    print(msg + f" | score {score:.2f}" + (" ★ best" if improved else ""))
++        print("    IDD-AW: " + fmt_nr(nr) + ("" if ok else f"  [{why}: haze bonus ignored]"))
+ 
+-    recent = [h.get("idd_mean_change", 1) for h in state["history"][-3:]]
+-    if len(epoch_times) >= 3 and max(recent) < 0.003:
+-        print("  ⚠ IDD-AW outputs still ~unchanged for 3 epochs (change < 0.003). Check keepfrac in the step logs; "
+-              "if it stays > 0.95, stop the run and report back.")
++    stuck = (not nr) or nr["mean_change"] < CFG["stuck_change"]
++    bad_streak = bad_streak + 1 if (stuck or not ok) else 0
++    if bad_streak >= CFG["diag_epochs"]:
++        reason = "outputs unchanged" if stuck else why
++        print(f"  ⚠ IDD-AW {reason} for {bad_streak} epochs in a row.")
++        if CFG["auto_stop"]:
++            stopped_reason = reason
++            print("  ⛔ auto_stop: ending training now to save GPU quota; final evaluation still runs. Send the log.")
++            break
+     if len(epoch_times) == 1:
+         left = CFG["total_epochs"] - (epoch + 1)
+         tot_h = left * epoch_times[0] / 3600
+@@ -856,8 +976,11 @@
+ else:
+     print("\n✅ Reached the final epoch.")
+ 
+-print(f"Done: epoch {state['epoch']}/{CFG['total_epochs']}, best score {state['best_psnr']:.2f}"
+-      + ("  (stopped for time; resume next session)" if stopped_for_time else ""))
++print(f"Done: epoch {state['epoch']}/{CFG['total_epochs']}, best score {state['best_psnr']:.2f}, "
++      f"best val PSNR {state['best_val_psnr']:.2f}"
++      + ("  (stopped for time; resume next session)" if stopped_for_time else "")
++      + (f"  (AUTO-STOPPED: {stopped_reason})" if stopped_reason else ""))
++print(f"Next session: set CFG['resume_expect_epoch'] = {state['epoch']} and attach this version's output.")
+ ''')
+ 
+ # ----------------------------------------------------------------------------
+@@ -911,6 +1034,7 @@
+     print(f"IDD-AW val FOG (n={nr_all['n']}): dark channel {nr_all['dcp_in']:.4f} -> {nr_all['dcp_out']:.4f} "
+           f"(haze reduction {nr_all['haze_reduction_%']:+.1f}%) | contrast {nr_all['contrast_in']:.4f} -> {nr_all['contrast_out']:.4f} | "
+           f"specks {nr_all['speck_in_%']:.2f}% -> {nr_all['speck_out_%']:.2f}% | mean pixel change {nr_all['mean_change']:.4f}")
++    print("  " + fmt_nr(nr_all))
+ 
+ with open(RESULTS_DIR / "metrics_summary.csv", "w", newline="") as f:
+     w = csv.writer(f)
+@@ -919,10 +1043,13 @@
+     w.writerow(["ALL", test["all"]["n"], "", f"{test['all']['psnr']:.2f}", "", f"{test['all']['ssim']:.4f}"])
+     if nr_all:
+         w.writerow([]); w.writerow(["iddaw_fog_val", "n", "robust_dcp_in", "robust_dcp_out", "haze_reduction_%",
+-                                    "contrast_in", "contrast_out", "speck_in_%", "speck_out_%", "mean_pixel_change"])
++                                    "contrast_in", "contrast_out", "speck_in_%", "speck_out_%", "mean_pixel_change",
++                                    "cast_%", "invented_texture_e-3", "lum_ratio", "clip_out_%", "keep_p50", "keep_gt099_%"])
+         w.writerow(["", nr_all["n"], f"{nr_all['dcp_in']:.4f}", f"{nr_all['dcp_out']:.4f}", f"{nr_all['haze_reduction_%']:.1f}",
+                     f"{nr_all['contrast_in']:.4f}", f"{nr_all['contrast_out']:.4f}", f"{nr_all['speck_in_%']:.3f}",
+-                    f"{nr_all['speck_out_%']:.3f}", f"{nr_all['mean_change']:.4f}"])
++                    f"{nr_all['speck_out_%']:.3f}", f"{nr_all['mean_change']:.6f}", f"{nr_all['cast_%']:.3f}", f"{nr_all['newtex']:.3f}",
++                    f"{nr_all['lum_ratio']:.4f}", f"{nr_all['clip_out_%']:.3f}", f"{nr_all['keep_p50']:.4f}",
++                    f"{nr_all['keep_gt099_%']:.2f}"])
+ print("saved", RESULTS_DIR / "metrics_summary.csv")
+ ''')
+ 
