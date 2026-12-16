@@ -67,6 +67,8 @@ student/                 distilled edge model (2.0 M params)                    
   results/               teacher vs student, ONNX benchmark, distillation log, comparison image
 dehaze_model.py          PyTorch definitions of both models
 scripts/dehaze_image.py  run the student (ONNX) or the teacher on one image
+scripts/dehaze_video.py  run the student on a video / frame folder: side-by-side video, fps, flicker
+docs/video_eval.md       video evaluation: method, first results, nuScenes steps
 ```
 
 ## Quick start
@@ -78,6 +80,8 @@ pip install torch && python scripts/dehaze_image.py foggy.jpg dehazed.png --teac
 ```
 
 All models take RGB input. The ONNX files take values in [0, 1]. The PyTorch modules in `dehaze_model.py` work in [-1, 1], and H and W must be multiples of 4.
+
+**Video** (a file or a folder of frames, e.g. nuScenes): `python scripts/dehaze_video.py foggy_drive.mp4 out.mp4` writes a side-by-side video plus speed and flicker numbers. See [docs/video_eval.md](docs/video_eval.md): on dense fog the model shimmers from frame to frame (flicker index 6.6), on light haze it changes nothing, and it runs at about 7.5 fps on a MacBook with CoreML.
 
 ## How it was built
 
