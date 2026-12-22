@@ -117,7 +117,8 @@ function start() {
 
   $('quality').value = settings.quality; $('quality').addEventListener('change', (e) => { settings.quality = e.target.value; maxRatio = ratio = Math.min(devicePixelRatio, caps[settings.quality]); $('density').value = { low: 0.55, medium: 0.8, high: 1, ultra: 1.3 }[settings.quality]; $('density').dispatchEvent(new Event('input')); slow = fast = 0; resize(); });
   $('sky').addEventListener('change', (e) => { weather.state.choice = e.target.value; }); $('sound').addEventListener('change', (e) => audio.set(e.target.checked)); $('again').addEventListener('click', () => { journey.again(); $('again').blur(); }); $('closemap').addEventListener('click', () => journey.toggle(false));
-  const kept = query.has('fresh') || query.has('hour') ? null : journey.restore(); if (kept) { if (kept.at) player.teleport(...kept.at); if (journey.met()) reveal(); if (PLAYABLE[kept.who]) choose(kept.who); cam.at.copy(player.pos); }
+  journey.hooks.guest = query.has('fresh') || query.has('hour'); // a visit like this neither reads nor overwrites saved progress
+  const kept = journey.hooks.guest ? null : journey.restore(); if (kept) { if (kept.at) player.teleport(...kept.at); if (journey.met()) reveal(); if (PLAYABLE[kept.who]) choose(kept.who); cam.at.copy(player.pos); }
   scene.matrixWorldAutoUpdate = false; for (const g of [props, woods.group]) { g.updateMatrixWorld(true); g.userData.still = true; }
   const frustum = new THREE.Frustum(), pv = new THREE.Matrix4(), perf = { fps: 0, times: [], cpu: 0 }, freeCam = { on: false };
   let last = performance.now(), windNow = settings.wind, acc = 0, frames = 0;
