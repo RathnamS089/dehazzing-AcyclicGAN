@@ -1,0 +1,16 @@
+// All sound is made here: wind and rain from filtered noise, and struck things from a few decaying partials.
+import { U } from './shared.js';
+let ctx, out, wind, rain; const st = { on: true };
+function start() {
+  if (ctx) return; try { ctx = new AudioContext(); } catch { return; } out = ctx.createGain(); out.gain.value = st.on ? 0.55 : 0; out.connect(ctx.destination);
+  const buf = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate), d = buf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; st.noise = buf;
+  const loop = (type, f, q) => { const s = ctx.createBufferSource(), b = ctx.createBiquadFilter(), g = ctx.createGain(); s.buffer = buf; s.loop = true; b.type = type; b.frequency.value = f; b.Q.value = q; g.gain.value = 0; s.connect(b).connect(g).connect(out); s.start(); return { b, g }; }; wind = loop('bandpass', 380, 0.7); rain = loop('highpass', 2600, 0.3);
+}
+for (const e of ['pointerdown', 'keydown']) addEventListener(e, start, { once: true });
+const tone = (f, len, vol, type = 'sine', to = f) => { const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime; o.type = type; o.frequency.setValueAtTime(f, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, to), t + len); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len); o.connect(g).connect(out); o.start(t); o.stop(t + len); };
+const puff = (f, len, vol, q = 1, type = 'bandpass', to = f) => { const s = ctx.createBufferSource(), b = ctx.createBiquadFilter(), g = ctx.createGain(), t = ctx.currentTime; s.buffer = st.noise; b.type = type; b.Q.value = q; b.frequency.setValueAtTime(f, t); b.frequency.exponentialRampToValueAtTime(Math.max(30, to), t + len); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len); s.connect(b).connect(g).connect(out); s.start(t, Math.random() * 2); s.stop(t + len); };
+const S = {
+  whoosh: (k) => puff(500, 0.22, 0.22 * k, 1.2, 'bandpass', 1500), hit: (k) => { puff(260, 0.16, 0.8 * k, 0.8, 'lowpass', 90); tone(120, 0.14, 0.4 * k, 'sine', 55); }, clang: (k) => { for (const [m, v] of [[1, 0.10], [2.32, 0.08], [3.87, 0.05], [5.1, 0.03]]) tone(520 * m * (0.95 + Math.random() * 0.1), 0.5, v * k); puff(3000, 0.05, 0.3 * k); },
+  hoof: (k) => { puff(190, 0.07, 0.35 * k, 1, 'lowpass', 90); }, step: (k) => puff(700, 0.05, 0.06 * k, 0.6), thunder: () => { puff(160, 3.2, 1.0, 0.4, 'lowpass', 40); }, bell: (k, f = 110) => { for (const [m, v, l] of [[0.5, 0.20, 9], [1, 0.22, 7], [1.19, 0.12, 5], [1.5, 0.08, 4], [2, 0.14, 4], [2.74, 0.06, 2.4], [4.1, 0.04, 1.2]]) tone(f * m, l, v * k); puff(900, 0.05, 0.2 * k); }, note: (k, f = 440) => { tone(f, 1.6, 0.09 * k, 'triangle'); tone(f * 1.5, 1.2, 0.05 * k); }, slam: (k) => { puff(120, 0.7, 1.1 * k, 0.5, 'lowpass', 40); tone(62, 0.6, 0.6 * k, 'sine', 30); },
+};
+export const audio = { st, play(name, k = 1, f) { if (ctx && st.on) S[name](k, f); }, set(on) { st.on = on; if (out) out.gain.value = on ? 0.55 : 0; }, update(high = 0) { if (!ctx) return; const w = U.uWind.value, t = U.uTime.value; wind.g.gain.value = (0.05 + 0.13 * w) * (0.7 + 0.3 * Math.sin(t * 0.7) * Math.sin(t * 0.31)) + 0.06 * high; wind.b.frequency.value = 260 + 200 * w + 90 * Math.sin(t * 0.5) + 200 * high; rain.g.gain.value = 0.10 * U.uRain.value; } };

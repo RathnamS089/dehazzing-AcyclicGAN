@@ -1,0 +1,5 @@
+recordings/
+trailer/f/*
+trailer/p/*
+!trailer/*/.gitkeep
+trailer/out/
