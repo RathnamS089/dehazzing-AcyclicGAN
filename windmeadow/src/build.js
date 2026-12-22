@@ -43,7 +43,7 @@ void main() {
   else if (m == 14) glow = .7 + .5 * nz(vec2(uv.x, uv.y - uTime * .5));
   vec3 dx = dFdx(vW), dy = dFdy(vW), r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1); det *= float(gl_FrontFacing) * 2. - 1.; vec3 g3 = sign(det) * (dFdx(h) * r1 + dFdy(h) * r2); if (h != 0.) n = normalize(abs(det) * n - g3 * min(1., .6 * abs(det) / max(length(g3), 1e-9)));
   c *= 1. - .30 * uWet * (.4 + .6 * sat(n.y));
-  float sh = shadowAt(vW + normalize(vN) * .05) * cloudShade(vW), nl = dot(n, L), thin = step(.001, vS), d = band(sat(nl)) + sat(-nl) * .55 * thin; float wash = texture(uNoise, vec2(vW.x + vW.z, vW.y * 1.7) / 13.).r; c *= mix(vec3(.84, .92, 1.02), vec3(1.14, 1.06, .92), wash);
+  vec3 so = normalize(vN); so *= m == 8 ? .26 * sign(dot(so, L)) : .05; float sh = shadowAt(vW + so) * cloudShade(vW), nl = dot(n, L), thin = step(.001, vS), d = band(sat(nl)) + sat(-nl) * .55 * thin; float wash = texture(uNoise, vec2(vW.x + vW.z, vW.y * 1.7) / 13.).r; c *= mix(vec3(.84, .92, 1.02), vec3(1.14, 1.06, .92), wash);
   float ground = textureLod(uHeight, worldUV(vW.xz), 0.).r, ao = mix(.55, 1., sat((vW.y - ground) / 1.6)) * mix(.62, 1., sat(n.y * .5 + .75));
   vec3 col = c * (uLightCol * sh * d + mix(uAmbGround, uAmbSky, n.y * .5 + .5) * ao * (1.22 + .5 * uMood) + uLightCol * uAmbGround * (1. - n.y * .5) * .16 * ao) + rimLight(n, V, sh, .16);
   if (gloss > 0.) { vec3 R = reflect(-V, n), sk = skyGrad(normalize(vec3(R.x, abs(R.y) + .03, R.z))); float fr = .05 + .5 * pow(1. - sat(dot(n, V)), 4.); col += (m == 9 ? c * 2.2 : vec3(1.)) * gloss * (sk * (m == 9 ? .45 : fr) + uLightCol * sh * pow(sat(dot(n, normalize(L + V))), 50.) * .6); }
