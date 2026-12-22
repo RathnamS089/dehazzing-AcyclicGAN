@@ -39,8 +39,9 @@ void main() {
   if (shafts > 0.) c += texture(tr, vUv).r * shafts * glowCol;
   c = film(c); float l = dot(c, vec3(.28, .62, .10));
   c = mix(vec3(l), c, sat_); c *= mix(tShade, tLight, smoothstep(.05, .72, l));
-  c = sat(c); c = mix(c, c * c * (3. - 2. * c), con * .7); c += vec3(.010, .016, .022) * (1. - l); // shade never quite closes
-  vec2 v = (vUv - .5) * vec2(min(aspect, 1.6) * .8, 1.); c *= 1. - .20 * smoothstep(.14, .9, dot(v, v) * 1.6);
+  // Watercolour: thin washes over warm paper, so nothing is ever quite black or fully saturated.
+  c = sat(c); c = mix(vec3(dot(c, vec3(.28, .62, .10))), c, .88); c = pow(c, vec3(.93)) * vec3(.935, .928, .912) + vec3(.046, .044, .052); c += vec3(.010, .016, .022) * (1. - l); // shade never quite closes
+  vec2 v = (vUv - .5) * vec2(min(aspect, 1.6) * .8, 1.); c = mix(c, vec3(.93, .91, .86) * (.35 + .65 * dot(c, vec3(.33))), .22 * smoothstep(.30, 1.1, dot(v, v) * 1.6));
   gl_FragColor = vec4(c + (fract(52.98 * fract(dot(gl_FragCoord.xy, vec2(.0671, .00584)))) - .5) / 255., 1.);
 }`, { t: val(null), tb: val(null), tr: val(null), px: val(new THREE.Vector2()), sun: val(new THREE.Vector2()), aspect: val(1), shafts: val(0), bloom: val(0.5), paint: val(0), ...G });
 
@@ -56,7 +57,7 @@ void main() {
     for (let i = chain.length - 1; i > 0; i--) { up.uniforms.t.value = chain[i].texture; up.uniforms.px.value.set(1 / chain[i].width, 1 / chain[i].height); up.uniforms.k.value = 0.8; draw(up, chain[i - 1], false); }
     const day = 1 - Math.min(1, U.uNight.value * 2), facing = camera.getWorldDirection(f).dot(U.uSunDir.value); let k = Math.max(0, facing) ** 1.5 * day * (0.55 + 0.7 * U.uMist.value + 0.5 * U.uFog.value + 0.35 * U.uCover.value) * (state.level === 'low' ? 0 : 1);
     if (k > 0.01) { s.copy(U.uSunDir.value).multiplyScalar(1000).add(camera.position).project(camera); shaft.uniforms.sun.value.set(s.x * 0.5 + 0.5, s.y * 0.5 + 0.5); const off = Math.max(Math.abs(s.x), Math.abs(s.y)); k *= Math.max(0, Math.min(1, (1.9 - off) / 0.8)); shaft.uniforms.t.value = chain[0] && main.texture; shaft.uniforms.aspect.value = state.w / state.h; if (k > 0.01) draw(shaft, rays); }
-    const u = last.uniforms; u.t.value = main.texture; u.tb.value = chain[0].texture; u.tr.value = rays.texture; u.px.value.set(1 / state.w, 1 / state.h); u.aspect.value = state.w / state.h; u.shafts.value = k > 0.01 ? k * 1.5 : 0; u.bloom.value = 0.30; u.paint.value = state.level === 'ultra' ? 0.7 : 0; draw(last, null);
+    const u = last.uniforms; u.t.value = main.texture; u.tb.value = chain[0].texture; u.tr.value = rays.texture; u.px.value.set(1 / state.w, 1 / state.h); u.aspect.value = state.w / state.h; u.shafts.value = k > 0.01 ? k * 1.5 : 0; u.bloom.value = 0.30; u.paint.value = state.level === 'ultra' ? 0.8 : state.level === 'high' ? 0.65 : 0; draw(last, null);
   }
   return { render, resize, state, grade: G };
 }

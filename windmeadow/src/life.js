@@ -15,7 +15,7 @@ export const settle = (x, z, ok = open) => { for (let k = 0; k < 900; k++) { con
 
 export function createLife(scene, towns) {
   /* Townsfolk. The hour says where each should be; a route over the town's own grid says how to get there. */
-  const people = [], navs = {}, JOBS = { tarrow: [0, 1, 5, 7, 8, 2], overwend: [0, 1, 2, 3, 4, 5], sedgeholt: [1, 0, 6, 5, 4, 3], tollen: [0, 1, 2, 3, 4] }; // which workplace each trade keeps
+  const people = [], navs = {}, JOBS = { tarrow: [0, 1, 5, 7, 8, 2], overwend: [0, 1, 2, 3, 4, 5], sedgeholt: [1, 0, 6, 5, 4, 3], tollen: [0, 1, 2, 3, 4], harrow: [0, 1, 2, 3, 4, 5], light: [0, 1, 2, 3, 4, 5] }; // which workplace each trade keeps
   for (const [id, defs] of Object.entries(TOWNSFOLK)) {
     const t = towns.places[id]; navs[id] = new Nav(t.x, t.z, 105); const nav = navs[id], on = (x, z) => { const k = nav.cell(x, z); return k < 0 ? [x, z] : [nav.x0 + (k % nav.n + 0.5) * 1.25, nav.z0 + (((k / nav.n) | 0) + 0.5) * 1.25]; };
     defs.forEach((d, i) => { const home = t.homes[(i * 5) % t.homes.length], post = t.posts[JOBS[id][i - 1]], a = i / defs.length * 6.283, sq = on(t.square[0] + Math.cos(a) * (i % 2 ? 2.4 : 4), t.square[1] + Math.sin(a) * (i % 2 ? 2.4 : 4)); const f = new Figure(d, scene); f.show(false);

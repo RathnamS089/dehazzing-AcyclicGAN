@@ -6,8 +6,9 @@ import { noiseAt, landAt } from './world.js';
 import { floorAt } from './collide.js';
 import { Builder, solid, castsShadow, limb } from './props.js';
 import { model, wearModel, looseProp } from './model.js';
-import { Sculpt, skeleton, skinned, Drape, fabric, plainFabric, shade } from './body.js';
+import { Sculpt, skeleton, skinned, outline, Drape, fabric, plainFabric, shade } from './body.js';
 import { sculptHead } from './head.js';
+import { wearFace, face } from './face.js';
 
 export const damp = (a, b, k, dt) => a + (b - a) * (1 - Math.exp(-k * dt));
 export const angle = (d) => Math.atan2(Math.sin(d), Math.cos(d));
@@ -87,7 +88,7 @@ export function joints(d) {
 const torsoW = (J) => (y) => { const { L, T } = J, a = [['hips', L + 0.04], ['spine', L + 0.17 * T], ['chest', L + 0.36 * T]]; if (y <= a[0][1]) return { hips: 1 }; for (let i = 0; i < 2; i++) if (y < a[i + 1][1]) { const t = sstep(a[i][1], a[i + 1][1], y); return { [a[i][0]]: 1 - t, [a[i + 1][0]]: t }; } return { chest: 1 }; };
 // Half width, front, back at heights up the torso; everything worn on the body follows it.
 export function torsoRings(w, grow = 0, from = -0.03, to = 0.565) {
-  const { J, d } = w, W = torsoW(J), g = d.girth, b = d.belly || 0, bu = d.bust || 0, K = [[-0.03, 0.168 * d.hip, 0.108, 0.128], [0.05, 0.166 * d.hip, 0.106 + b * 0.05, 0.122], [0.17, 0.140, 0.098 + b * 0.075, 0.094], [0.28, 0.150, 0.108 + b * 0.05, 0.098], [0.385, 0.166 * (0.6 + 0.4 * d.sh), 0.120 + bu * 0.032, 0.108], [0.455, 0.172 * (0.45 + 0.55 * d.sh), 0.112 + bu * 0.012, 0.106], [0.515, 0.150 * d.sh, 0.082, 0.090], [0.545, 0.098, 0.062, 0.076], [0.565, 0.066, 0.050, 0.070]];
+  const { J, d } = w, W = torsoW(J), g = d.girth, b = d.belly || 0, bu = d.bust || 0, K = [[-0.03, 0.168 * d.hip, 0.108, 0.128], [0.05, 0.166 * d.hip, 0.106 + b * 0.05, 0.122], [0.17, 0.140 * (d.waist || 1), 0.098 + b * 0.075, 0.094], [0.28, 0.150, 0.108 + b * 0.05, 0.098], [0.385, 0.166 * (0.6 + 0.4 * d.sh), 0.120 + bu * 0.032, 0.108], [0.455, 0.172 * (0.45 + 0.55 * d.sh), 0.112 + bu * 0.012, 0.106], [0.515, 0.150 * d.sh, 0.082, 0.090], [0.545, 0.098, 0.062, 0.076], [0.565, 0.066, 0.050, 0.070]];
   return K.filter((k) => k[0] >= from - 1e-6 && k[0] <= to + 1e-6).map(([t, x, f, r]) => { const y = J.L + t * J.T, gg = t > 0.5 ? 1 : g; return { p: [0, y, t > 0.5 ? -0.010 : 0], r: [x * gg + grow, f * gg + grow, r * gg + grow], n: t > 0.3 && t < 0.53 ? 2.35 : 2.15, w: W(y) }; });
 }
 export const wear = {
@@ -102,12 +103,12 @@ export const wear = {
   },
   pouch(w, { a = 0.9, color = '#6b4a30', size = 1, y }) { const B = w.belt, x = Math.sin(a) * (B.r[0] + 0.022), z = Math.cos(a) * (B.r[1] + 0.022), Y = (y ?? B.y) - 0.045 * size; w.S.blob([x, Y, z], [0.045 * size, 0.052 * size, 0.030 * size], 'hips', { fab: 'leather', color, rot: [0, a, 0] }); w.S.blob([x * 1.02, Y + 0.022 * size, z * 1.02], [0.047 * size, 0.03 * size, 0.033 * size], 'hips', { fab: 'leather', color: shade(color, 0.8), rot: [0, a, 0] }); w.S.blob([x + Math.sin(a) * 0.033 * size, Y + 0.004, z + Math.cos(a) * 0.033 * size], 0.006, 'hips', { fab: 'plate', color: '#b99a55', seg: 8 }); },
   /* Skirts of tunics, gowns and coats. Hung from eight pairs of bones that swing clear of the legs. */
-  skirt(w, { color, fab = 'wool', len = 0.45, flare = 0.10, folds = 9, fold = 0.018, gap = 0, trim, trimW = 0.035, y = 0.10, sway = 0.5, scallop = 0, grow = 0.010, paint, turn = 0, trimFab }) {
+  skirt(w, { color, fab = 'wool', len = 0.45, flare = 0.10, folds = 9, fold = 0.018, gap = 0, trim, trimW = 0.035, y = 0.10, sway = 0.5, scallop = 0, grow = 0.010, paint, turn = 0, trimFab, pleats = 0, pleat = 0.012 }) {
     const { J, d, S } = w, Y = J.L + y * J.T, rr = torsoRings(w, grow), i = Math.max(0, rr.findIndex((q) => q.p[1] > Y) - 1), a = rr[i], b = rr[i + 1], t = (Y - a.p[1]) / (b.p[1] - a.p[1]), r0 = [0, 1, 2].map((k) => mix(a.r[k], b.r[k], t)), hip = [0.168 * d.hip * d.girth + grow, 0.110 * d.girth + grow, 0.130 * d.girth + grow], n = 6, R = [];
     for (let k = 0; k <= n; k++) { const q = k / n, yy = Y - len * q, h = sat((Y - yy) / 0.12), e = flare * q ** 1.15; R.push({ p: [0, yy, 0], r: [0, 1, 2].map((m) => mix(r0[m], Math.max(r0[m], hip[m]), h) + e * (m ? 1.12 : 0.9)), w: 'hips', n: 2.1 }); }
     const y1 = J.L + 0.02, y2 = J.L - 0.40 * d.leg, weight = (ang, q, p) => { const s = ss(y1 + 0.02, y1 - 0.10, p[1]), l = ss(y2 + 0.09, y2 - 0.09, p[1]), u = ((ang / TAU) * SK + SK) % SK, k = Math.floor(u) % SK, f = u - Math.floor(u), o = { hips: 1 - s }; for (const [m, v] of [[k, 1 - f], [(k + 1) % SK, f]]) { if (s > 0.01) { o['sk' + m] = (o['sk' + m] || 0) + v * s * (1 - l); o['sl' + m] = v * s * l; } } return o; };
     const pt = (ang, q) => (trim && q.t > 1 - trimW / len ? trim : paint ? paint(ang, q) : color); w.hasSkirt = Math.max(w.hasSkirt || 0, len); w.skirtR = R.map((q) => [q.p[1], q.r]);
-    S.loft(R, { seg: 48, sub: 3, fab, fold, folds, foldAt: 0.8, gap, turn, weight, paint: pt, sway: (q) => sway * q.t, paintFab: trimFab ? (ang, q) => (q.t > 1 - trimW / len ? trimFab : undefined) : undefined });
+    S.loft(R, { seg: pleats ? pleats * 4 : 48, sub: 3, fab, disp: pleats ? (a, q) => { const s = ((a / TAU) * pleats) % 1; return pleat * (0.25 + q.t) * (s < 0.7 ? s / 0.7 : (1 - s) / 0.3); } : undefined, fold: pleats ? 0 : fold, folds, foldAt: 0.8, gap, turn, weight, paint: pt, sway: (q) => sway * q.t, paintFab: trimFab ? (ang, q) => (q.t > 1 - trimW / len ? trimFab : undefined) : undefined });
   },
   sleeves(w, { color, fab = 'linen', loose = 0.012, to = 1, cuff, cuffColor, cuffFab, puff = 0, only }) {
     const { J, S, d } = w, m = d.limb; for (const [n, s] of [['L', -1], ['R', 1]]) { if (only && only !== n) continue; const x = s * J.sx, z = -0.012, Y = (t) => J.sy - (J.sy - J.wrist) * t, e = 0.285 / 0.54, r = (t) => mix(0.052, 0.033, sat(t)) * m + loose * (0.6 + 0.6 * Math.sin(sat(t / Math.max(to, 0.3)) * 3.1)), U = 'uarm' + n, F = 'farm' + n;
@@ -156,18 +157,18 @@ const CUTS = { light1: [0.24, 0.46, 0.68], light2: [0.24, 0.46, 0.68], heavy: [0
 
 export class Figure {
   constructor(def, scene) {
-    const d = (this.d = { leg: 1, torso: 1, sh: 1, hip: 1, arm: 1, girth: 1, limb: 1, head: 1.08, hand: 1, scale: 0.96, stride: 1, lean: 1, pitch: 0.75, ...def.dims }), c = { skin: '#b98262', ...def.colors };
+    const d = (this.d = { leg: 1, torso: 1, sh: 1, hip: 1, arm: 1, girth: 1, limb: 1, head: 1.08, hand: 1, scale: 0.96, stride: 1, lean: 1, pitch: 0.75, ...def.dims }), drawn = def.model ? 0 : [(d.head *= 1.12), (d.girth *= 0.90), (d.limb *= 0.86), (d.sh *= 0.93), (d.hand *= 0.92)], c = { skin: '#b98262', ...def.colors };
     this.def = def; this.c = c; this.seed = serial++ * 7.31; this.phase = this.seed % 1; this.open = 0; this.squash = 0; this.airT = 0; this.sit = 0; this.talk = 0; this.gust = 0; this.look = 0; this.nod = 0; this.blinkT = 2; this.shift = 0; this.shiftTo = 1; this.shiftT = 3; this.drop = 0; this.tilt = 0; this.rideW = 0; this.accel = 0; this.lastSpeed = 0; this.eyes = [0, 0, 0]; this.feet = [{ y: 0 }, { y: 0 }]; this.swing = Array.from({ length: SK }, () => [0, 0]);
     this.group = new THREE.Group(); this.group.scale.setScalar(d.scale); scene.add(this.group);
     const made = def.model && model(def.model.id); if (made) { const r = made.rig, q = r.rest; d.leg = r.L / 0.92; d.torso = (q.neck[1] - r.L) / 0.565; d.arm = (q.uarmR[1] - q.handR[1]) / 0.54; }
     const J = (this.J = joints(d)); if (made) fitJoints(J, made.rig, d); const sk = skeleton(J.t), S = new Sculpt(sk.index), w = (this.w = { S, J, d, c }); this.b = sk.bones;
-    if (made) { this.mat = made.mat; this.own = wearModel(made, sk.bones, this.group); this.group.add(sk.list[0]); } else {
-    const eyes = {}, H = sculptHead(S, { s: J.hs, at: J.face, eyes, cols: def.fine ? 88 : 60 }, { skin: c.skin, hair: c.hair, ...def.face }); w.H = H;
+    if (made) { this.mat = made.mat; this.own = wearModel(made, sk.bones, this.group); this.group.add(sk.list[0]); if (made.rig.hang) { w.hasSkirt = 0.4; w.skirtR = made.rig.hang; } if (def.over) { def.over(w, wear); this.group.add(skinned(S, sk, plainFabric())); } } else {
+    const eyes = {}, H = sculptHead(S, { s: J.hs, at: J.face, eyes, cols: def.fine ? 88 : 60 }, { skin: c.skin, hair: c.hair, worn: face('mishu') ? 'mishu' : null, ...def.face }); w.H = H;
     for (const n of ['L', 'R']) for (const k of ['eye', 'lid']) { const o = sk.bones[k + n], h = sk.bones.head, e = eyes[n]; o.position.set(e[0] - sk.at.head[0], e[1] - sk.at.head[1], e[2] - sk.at.head[2]); }
     def.dress(w, wear);
-    this.mat = def.own ? fabric() : plainFabric(); this.mesh = skinned(S, sk, this.mat); this.group.add(this.mesh); }
+    this.mat = def.own ? fabric() : plainFabric(); this.mesh = skinned(S, sk, this.mat); this.group.add(this.mesh); if (H.f.worn) { const p = H.P(0, -0.004, 0.047), h = sk.at.head; this.worn = wearFace(H.f.worn, sk.bones.head, p.map((v, i) => v - h[i]), J.hs, H.f, c); this.worn.uniforms = this.worn.material.uniforms; } }
     this.held = {}; // props that can be shown and hidden, each riding on a bone
-    for (const [name, [bone, draw, place]] of Object.entries(def.props || {})) { const P = new Sculpt({ x: 0 }); draw(P, d); const o = castsShadow(new THREE.Mesh(P.geometry(), made ? plainFabric() : this.mat)); o.frustumCulled = false; if (place) o.position.set(...place); sk.bones[bone].add(o); this.held[name] = o; }
+    for (const [name, [bone, draw, place]] of Object.entries(def.props || {})) { const P = new Sculpt({ x: 0 }); draw(P, d); const o = outline(castsShadow(new THREE.Mesh(P.geometry(), made ? plainFabric() : this.mat))); o.frustumCulled = false; if (place) o.position.set(...place); sk.bones[bone].add(o); this.held[name] = o; }
     if (made) for (const [name, [from, bone, at, turn]] of Object.entries(def.model.props || {})) { const o = looseProp(this.own[from]); o.position.set(...at); o.rotation.set(...turn); sk.bones[bone].add(o); this.held[name] = o; }
     if (def.own) this.prop('weapon', false);
     if (def.wings) this.wings = [-1, 1].map((s) => node(sk.bones.chest, 0, J.nk - J.L - 0.33 * d.torso - 0.05, -(def.wingZ ?? 0.13), (b) => def.wings(b, s, d)));
@@ -277,7 +278,7 @@ export class Figure {
     // Eyes: small jumps of attention, and blinks that fall between them.
     const E = this.eyes; E[2] -= dt; if (E[2] < 0) { E[2] = 0.6 + 2.2 * Math.abs(Math.sin(t * 5.7)); E[0] = Math.sin(t * 13.1) * 0.16 + Math.max(-0.25, Math.min(0.25, (gaze - this.look) * 0.8)); E[1] = Math.sin(t * 17.3) * 0.07; }
     this.blinkT -= dt; if (this.blinkT < -0.16) this.blinkT = 1.8 + 3.2 * Math.abs(Math.sin(t * 2.3)); const bl = this.def.closed ? 1 : this.blinkT < 0 ? Math.sin((-this.blinkT / 0.16) * Math.PI) : 0;
-    for (const n of ['L', 'R']) { const e = b['eye' + n].rotation; e.y = damp(e.y, E[0], 30, dt); e.x = damp(e.x, E[1] + (up ? -up * 0.2 : 0), 30, dt); b['lid' + n].rotation.x = e.x * 0.6 + (bl * 0.80 + this.fightW * 0.10) * (this.def.model?.blink ?? 1); }
+    for (const n of ['L', 'R']) { const e = b['eye' + n].rotation; e.y = damp(e.y, E[0], 30, dt); e.x = damp(e.x, E[1] + (up ? -up * 0.2 : 0), 30, dt); if (this.worn) { const q = this.worn.uniforms; { q.uBlink.value = Math.min(1, bl); q.uFlash.value = this.mat.uniforms.uFlash.value; q.uTalk.value = this.talk * Math.max(0, Math.sin(t * 11.3) * Math.sin(t * 7.1) + 0.25); } } else if (this.w.H?.f.drawn) b['lid' + n].scale.y = 1 - 0.94 * bl - 0.14 * this.fightW * (1 - bl); else b['lid' + n].rotation.x = e.x * 0.6 + (bl * 0.80 + this.fightW * 0.10) * (this.def.model?.blink ?? 1); }
     b.jaw.rotation.x = this.talk * Math.max(0, Math.sin(t * 11.3) * Math.sin(t * 7.1) + 0.25) * 0.17 + (fight?.kind === 'roar' ? 0.3 : 0) + run * 0.03;
 
     if (this.def.hang) this.held[this.def.hang].rotation.x = 0.06 * Math.sin(t * 2.3) * (0.4 + wind) - (b.uarmR.rotation.x + b.farmR.rotation.x + b.handR.rotation.x + b.chest.rotation.x + b.spine.rotation.x);

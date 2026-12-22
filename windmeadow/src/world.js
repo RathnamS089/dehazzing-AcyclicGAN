@@ -37,16 +37,26 @@ export const PLACES = {
   overwend: { name: 'Overwend', kind: 'town', x: riverX(-560), z: -560, R: 120, note: 'mills and a street across the water' },
   sedgeholt: { name: 'Sedgeholt', kind: 'town', x: 820, z: 330, R: 125, note: 'reed-cutters, eelers and lamplight' },
   tollen: { name: 'Tollen', kind: 'town', x: 470, z: -840, R: 125, note: 'bell-founders under the broken aqueduct' },
+  harrow: { name: 'Harrowmarch', kind: 'town', x: -720, z: -715, R: 112, note: 'where the road-guild keeps its fire' },
+  light: { name: 'Lastlight', kind: 'town', x: 1284, z: -272, R: 92, note: 'the lamp before the sea' },
   minster: { name: 'The Quiet Minster', kind: 'ruin', x: -735, z: 735, R: 85, note: 'where nobody rings anything' },
   toll: { name: 'Crookgate', kind: 'ruin', x: 602, z: -372, R: 34, note: 'a fallen gatehouse' },
   stair: { name: 'Lanternless Tower', kind: 'ruin', x: -1130, z: 190, R: 34, note: 'its keeper left in the night' },
   ring: { name: 'The Nine Askers', kind: 'ruin', x: 470, z: 640, R: 34, note: 'stones that lean to listen' },
+  thorn: { name: 'Thornwatch', kind: 'ruin', x: -528, z: 830, R: 44, note: 'the fort that changed sides' },
+  king: { name: 'The Kneeling King', kind: 'ruin', x: 1040, z: 670, R: 38, note: 'he has not got up yet' },
+  barrow: { name: 'Barrow of Nine Doors', kind: 'ruin', x: 390, z: 1155, R: 34, note: 'eight of them are lies' },
+  steps: { name: 'The Giant’s Stair', kind: 'ruin', x: -1020, z: -462, R: 30, note: 'it goes up; that is all it does' },
+  abbey: { name: 'Sallow Abbey', kind: 'ruin', x: 800, z: -738, R: 38, note: 'the choir left, the song did not' },
+  keep: { name: 'The Sea Keep', kind: 'ruin', x: 1531, z: -325, R: 62, note: 'one window, one lamp' },
   averley: { name: 'Sunken Averley', kind: 'ruin', x: riverX(150), z: 150, R: 62, note: 'the lake keeps its bells' },
   carry: { name: 'The Long Carry', kind: 'ruin', x: 40, z: 427, R: 34, note: 'it took a lake across the valley' },
   whorl: { name: 'Whorl Hill', kind: 'ruin', x: 392, z: 268, R: 26, note: 'cut fresh every spring, nobody says why' },
   brow: { name: 'Morrow Brow', kind: 'ruin', x: -141, z: 60, R: 17, note: 'first to see the sun' },
   green: { name: 'Fallow Green', kind: 'camp', x: -58, z: 44, R: 24, note: 'where the walk begins' },
 };
+export const LAVENDER = [[-86, 128, 24, 17, 0.5], [-262, 74, 26, 20, -0.4], [104, 74, 26, 18, 0.9], [-520, -62, 30, 24, 0.2]]; // centre, half width, half depth, turn
+export const GLADE = { x: -392, z: -846, R: 15 }; // on no map
 const P = PLACES, TERRACE = 5.4;
 
 function rawHeight(x, z) {
@@ -96,7 +106,8 @@ function town(x, z, h) {
     const u = (P.tarrow.x + 95 - x) * 0.205 + 1.6 * Math.sin(z / 37), f = u / TERRACE - Math.floor(u / TERRACE), step = TERRACE * (Math.floor(u / TERRACE) + smooth(0.80, 0.97, f)), ramp = TERRACE * (u / TERRACE - 0.02), street = smooth(9, 5.5, Math.abs(z - P.tarrow.z)); h = mix(34 + mix(step, ramp, street), h, smooth(112, 200, q)); }
   q = Math.hypot(x - P.overwend.x, (z - P.overwend.z) * 0.85); if (q < 200) { const d = Math.abs(x - riverX(z)); h = mix(mix(-2.6, 4.2, smooth(12.5, 14.5, d)), h, smooth(105, 190, q)); }
   q = Math.hypot(x - P.sedgeholt.x, z - P.sedgeholt.z); if (q < 175) h = mix(-0.75 + 1.9 * smooth(0.18, 0.55, vnoise(x / 24 + 9, z / 24)), h, smooth(95, 170, q));
-  for (const [k, y, a, b] of [['tollen', 38, 105, 210], ['minster', 62, 62, 125], ['toll', 30, 22, 60], ['stair', 58, 18, 60], ['ring', 44, 46, 150]]) { q = Math.hypot(x - P[k].x, z - P[k].z); if (q < b) h = mix(y + 0.5 * vnoise(x / 19, z / 19), h, smooth(a, b, q)); }
+  for (const [k, y, a, b] of [['tollen', 38, 105, 210], ['minster', 62, 62, 125], ['toll', 30, 22, 60], ['stair', 58, 18, 60], ['ring', 44, 46, 150], ['harrow', 46, 78, 165], ['light', 10, 52, 118], ['thorn', 67, 36, 80], ['king', 42.5, 30, 70], ['barrow', 28, 34, 80], ['steps', 80, 22, 55], ['abbey', 30.5, 36, 85]]) { q = Math.hypot(x - P[k].x, z - P[k].z); if (q < b) h = mix(y + 0.5 * vnoise(x / 19, z / 19), h, smooth(a, b, q)); }
+  q = Math.hypot(x - P.barrow.x, z - P.barrow.z); if (q < 30) h += 8 * smooth(19.5, 2, q); // the mound
   return h;
 }
 
@@ -119,6 +130,12 @@ export const ROADS = [
   [[72, 372], [230, 520], [400, 628], [470, 616], [600, 560], [700, 450], [760, 410]],
   [[-842, 160], [-960, 176], [-1108, 190]],
   [[-700, -110], [-590, -112]],
+  [[-700, -110], [-752, -230], [-790, -400], [-756, -560], [-722, -640], [-720, -700]],
+  [[-720, -700], [-600, -716], [-430, -690], [-260, -640], [-90, -590], [ov.x - 60, ov.z]],
+  [[602, -372], [730, -408], [885, -418], [1040, -352], [1170, -292], [1284, -272]],
+  [[470, -840], [600, -800], [700, -752], [768, -742]],
+  [[-735, 665], [-660, 760], [-580, 822]],
+  [[760, 410], [880, 520], [980, 640]],
   [[-166, 74], [-176, 90], [-196, 130], [-206, 190], [-190, 250]],
 ];
 
@@ -165,7 +182,7 @@ export function build() {
   });
   for (let k = 0; k < N * N; k++) if (track[k] < 9 && heights[k] > 0.5) { const x = (k % N + 0.5) * TEXEL - HALF, z = (Math.floor(k / N) + 0.5) * TEXEL - HALF; if (Math.hypot(x - ov.x, z - ov.z) < 40 || Math.hypot(x - P.tarrow.x, z - P.tarrow.z) < 115) continue; heights[k] = mix(grade[k], heights[k], smooth(2.6, 9, track[k])); }
 
-  const towns = Object.values(PLACES), T0 = P.tarrow, O0 = P.overwend, L0 = P.tollen, squares = [[T0.x + 35, T0.z, 11], [T0.x + 35, T0.z - 26, 9], [O0.x - 58, O0.z + 3, 27], [O0.x + 48, O0.z, 17], [L0.x, L0.z + 18, 34], [L0.x - 20, L0.z + 14, 20]]; let lawn = 0;
+  const towns = Object.values(PLACES), T0 = P.tarrow, O0 = P.overwend, L0 = P.tollen, squares = [[T0.x + 35, T0.z, 11], [T0.x + 35, T0.z - 26, 9], [O0.x - 58, O0.z + 3, 27], [O0.x + 48, O0.z, 17], [L0.x, L0.z + 18, 34], [L0.x - 20, L0.z + 14, 20], [P.harrow.x, P.harrow.z, 30], [P.light.x, P.light.z, 24]]; let lawn = 0;
   for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
     const k = j * N + i, x = (i + 0.5) * TEXEL - HALF, z = (j + 0.5) * TEXEL - HALF, h = heights[k];
     if (h < -5) { packed[k * 4] = h; packed[k * 4 + 3] = 1; continue; }

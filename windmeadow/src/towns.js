@@ -4,6 +4,7 @@ import { U } from './shared.js';
 import { PLACES as P, heightAt, slopeAt, rng, roadPoints } from './world.js';
 import { Yard, Kit, place, mul } from './build.js';
 import { raise } from './vista.js';
+import { raiseWilds } from './wilds.js';
 import { addBox, addFloor, addRound, blocked } from './collide.js';
 
 const TAU = Math.PI * 2, r = rng(909), pick = (a) => a[Math.floor(r() * a.length)], sl = { x: 0, y: 0 }, steep = (x, z) => { slopeAt(x, z, sl); return Math.hypot(sl.x, sl.y); };
@@ -112,7 +113,7 @@ export function createTowns(scene) {
   { // Fallow Green: a wagon, a tent and a rail for the horses.
     const t = (out.green = { id: 'green', ...P.green, homes: [], posts: [] }), { x: X, z: Z } = t, g = heightAt(X - 9, Z - 8), K = Y.kit(X - 9, Z - 8).at(place(X - 9, g, Z - 8, 0.7)); for (const e of [-1, 1]) { K.beam([-1.4, -0.3, e * 2.2], [0, 2.7, e * 2], 0.1); K.beam([1.4, -0.3, e * 2.2], [0, 2.7, e * 2], 0.1); for (let k = 0; k < 4; k++) K.quad([e * 1.9 * (1 - k / 4), 0.05 + 2.6 * k / 4, 2.2 * e], [e * 1.9 * (1 - k / 4), 0.05 + 2.6 * k / 4, -2.2 * e], [e * 1.9 * (1 - (k + 1) / 4), 0.05 + 2.6 * (k + 1) / 4, -2.2 * e], [e * 1.9 * (1 - (k + 1) / 4), 0.05 + 2.6 * (k + 1) / 4, 2.2 * e], 'cloth', k % 2 ? '#c9b98f' : '#b8a67a', { sway: 0.03 }); } K.beam([0, 2.68, -2.3], [0, 2.68, 2.3], 0.1); addBox(X - 9, Z - 8, 1.6, 2, 0.7, g - 1, g + 2.2); Y.cart(X - 3, Z - 12, 2.4, ['#c9b98f', '#a4482f', '#6d7a3a']); Y.fence([[X + 7, Z - 4], [X + 13, Z - 6]], { h: 1.1 }); t.stable = [X + 10, Z - 1.5]; Y.barrel(X - 5.6, Z - 6); Y.sign(X + 3, Z + 9, 0.3, '#c08a2e'); const fx = X - 3, fz = Z - 4, fy = heightAt(fx, fz), Q = Y.kit(fx, fz).at(place(fx, fy, fz)); for (let k = 0; k < 9; k++) { const a = k / 9 * TAU; Q.lathe([[0.17, -0.1], [0.19, 0.08], [0, 0.2]], Math.sin(a) * 0.62, 0, Math.cos(a) * 0.62, 6, 'rubble', '#7e7d74'); } for (let k = 0; k < 4; k++) { const a = k * 0.8; Q.beam([Math.sin(a) * 0.45, 0.06, Math.cos(a) * 0.45], [-Math.sin(a) * 0.3, 0.3, -Math.cos(a) * 0.3], 0.1, 'ember', '#a04a20'); } addRound(fx, fz, 0.7, 0.4, fy); (Y.smoke ||= []).push([fx, fy + 0.5, fz]); }
 
-  raise(Y, { rubble, bellAt, road });
+  raise(Y, { rubble, bellAt, road }); raiseWilds(Y, { town, post, wall, rubble, ragged, road, moving, anim });
   const tris = Y.finish(group); scene.add(group); for (const t of Object.values(out)) t.stable ||= [t.x, t.z];
   return { group, places: out, smoke: Y.smoke, lamps: Y.lamps, tris, update: () => { const t = U.uTime.value; for (const f of anim) f(t); } };
 }

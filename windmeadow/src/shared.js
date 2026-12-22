@@ -7,7 +7,7 @@ export const U = {
   uHeight: f(null), uMask: f(null), uLand: f(null), uSway: f(null), uMeadow: f(null), uAir: f(null), uTrample: f(null), uSwayC: { value: new THREE.Vector2() }, uTrampleC: { value: new THREE.Vector2() }, uNoise: f(null), uShadow: f(null), uShadowMat: { value: new THREE.Matrix4() }, uShadowN: f(null), uShadowNMat: { value: new THREE.Matrix4() },
   uTime: f(), uWind: f(1), uWindPhase: f(), uCloudPhase: f(), uWindDir: { value: new THREE.Vector2(0.86, 0.51).normalize() },
   uLightDir: v3(), uLightCol: v3(), uAmbSky: v3(), uAmbGround: v3(), uZenith: v3(), uHorizon: v3(), uGlow: v3(), uSunDir: v3(), uMoonDir: v3(),
-  uCloudLit: v3(), uCloudDark: v3(), uNight: f(), uHaze: f(0.00058), uFar: v3(), uMood: f(), uStorm: f(), uFog: f(), uCover: f(), uRain: f(), uWet: f(), uBolt: f(), uMist: f(), uExposure: f(1), uDensity: f(1),
+  uCloudLit: v3(), uCloudDark: v3(), uNight: f(), uHaze: f(0.00058), uFar: v3(), uMood: f(), uStorm: f(), uFog: f(), uCover: f(), uRain: f(), uWet: f(), uBolt: f(), uMist: f(), uExposure: f(1), uDensity: f(1), uCastle: { value: new THREE.Vector4() },
 };
 
 export const COMMON = /* glsl */`
@@ -19,6 +19,7 @@ uniform sampler2DShadow uShadow, uShadowN;
 uniform mat4 uShadowMat, uShadowNMat;
 uniform float uStorm, uFog, uCover, uRain, uWet, uBolt, uTime, uWind, uWindPhase, uCloudPhase, uNight, uHaze, uMist, uExposure, uDensity, uMood;
 uniform vec2 uWindDir, uSwayC, uTrampleC;
+uniform vec4 uCastle; // the turtle overhead: where, which way, whether
 uniform vec3 uLightDir, uLightCol, uAmbSky, uAmbGround, uZenith, uHorizon, uGlow, uFar, uSunDir, uMoonDir, uCloudLit, uCloudDark;
 #define sat(x) clamp(x, 0., 1.)
 const float WORLD = ${SIZE.toFixed(1)};
@@ -53,7 +54,12 @@ float cloudAt(vec2 p) {
   return smoothstep(.47 - .20 * uCover, .63 - .14 * uCover, n + (textureLod(uNoise, p / 97., 0.).a - .5) * .07 * uCover);
 }
 const float AIR = 1280.;
-float cloudShadeRaw(vec3 w) { return 1. - .76 * cloudAt(w.xz + uLightDir.xz / max(uLightDir.y, .28) * (520. - w.y)); }
+float castleShade(vec3 w) {
+  vec2 p = w.xz + uLightDir.xz / max(uLightDir.y, .22) * (236. - w.y) - uCastle.xy; if (uCastle.w < .5 || dot(p, p) > 62500.) return 1.;
+  vec2 f = vec2(-sin(uCastle.z), cos(uCastle.z)), q = vec2(dot(p, f), dot(p, vec2(-f.y, f.x))); float d = length(q / vec2(138., 98.)), legs = min(length((abs(q) - vec2(92., 96.)) / vec2(44., 20.)), length((q - vec2(165., 0.)) / vec2(34., 20.)));
+  return 1. - .62 * max(smoothstep(1.06, .86, d), smoothstep(1.2, .8, legs));
+}
+float cloudShadeRaw(vec3 w) { return (1. - .76 * cloudAt(w.xz + uLightDir.xz / max(uLightDir.y, .28) * (520. - w.y))) * castleShade(w); }
 // Cloud shadow (r) and gust (g) near the camera are drawn once per frame by sim.js.
 vec2 airAt(vec3 w) { vec2 q = (w.xz - uSwayC) / AIR; if (max(abs(q.x), abs(q.y)) > .49) return vec2(cloudShadeRaw(w), gustAt(w.xz)); return textureLod(uAir, q + .5, 0.).rg; }
 float cloudShade(vec3 w) { vec2 q = (w.xz - uSwayC) / AIR; if (max(abs(q.x), abs(q.y)) > .49) return cloudShadeRaw(w); return textureLod(uAir, q + .5, 0.).r; }
@@ -62,7 +68,7 @@ float gustNear(vec2 p) { vec2 q = (p - uSwayC) / AIR; if (max(abs(q.x), abs(q.y)
 // People beside the player have their own fine map; everything else shares the wide one.
 float shadowPeople(vec3 w) {
   vec3 s = (uShadowNMat * vec4(w, 1.)).xyz; vec2 e = abs(s.xy - .5); if (max(e.x, e.y) > .49 || s.z > 1.) return 1.;
-  float r = 0.; const float o = 1.3 / 1024.; r += texture(uShadowN, s + vec3(-o, -o, 0.)); r += texture(uShadowN, s + vec3(o, -o, 0.)); r += texture(uShadowN, s + vec3(-o, o, 0.)); r += texture(uShadowN, s + vec3(o, o, 0.)); return r * .25;
+  float r = 0.; const float o = 1.7 / 1024.; for (int i = -1; i < 2; i++) for (int j = -1; j < 2; j++) r += texture(uShadowN, s + vec3(float(i) * o, float(j) * o, 0.)) * (i == 0 ? 2. : 1.) * (j == 0 ? 2. : 1.); return r / 16.;
 }
 float shadowAt(vec3 w) {
   vec3 s = (uShadowMat * vec4(w, 1.)).xyz;
@@ -105,19 +111,31 @@ vec3 finish(vec3 c) { return min(max(c, 0.) * uExposure, 9.); }
 
 // Shading gathers into three soft steps, as a brush would lay it.
 float band(float x) { float q = sat(x) * 3., f = floor(q); return mix(x, (f + smoothstep(.25, .75, q - f)) / 3., .55); }
+// Drawn people: soft pastel paint, two clean tones with a tinted shade, and the edge of the shade warmed a little.
+vec3 pastel(vec3 c) { float l = dot(c, vec3(.3, .6, .1)); return (mix(vec3(l) * vec3(1.03, 1., .98), c, .92) + vec3(.020, .018, .022)) / (1. + .62 * l); }
+vec3 cel(vec3 c, vec3 n, float thrown, float cloud, float soft, vec3 edge, float occ) {
+  float nl = dot(n, uLightDir), l = smoothstep(0., soft, nl - .05) * smoothstep(.12, .80, thrown), e = l * (1. - l) * 4., core = smoothstep(-.20, -.62, nl), o = smoothstep(.16, .60, occ), skin = step(1.15, edge.r);
+  float y = dot(c, vec3(.3, .6, .1)); vec3 rich = mix(c, c * c / max(y, .02), .22), amb = mix(uAmbGround, uAmbSky, .66 + .18 * n.y), sun = uLightCol * cloud;
+  vec3 lit = c * (amb * .90 + sun * .56) * mix(.92, 1.10, smoothstep(.1, 1., nl)) * mix(vec3(1.), mix(vec3(.80, .76, .90), vec3(.94, .74, .70), skin), o * .75);
+  vec3 dark = rich * mix(vec3(.88, .82, 1.04), vec3(1.00, .80, .80), skin) * (amb + sun * .13) * mix(1., .80, core) * mix(1., .58, o);
+  dark += rich * uAmbGround * sat(-n.y + .1) * .22; // light coming back up off the ground
+  return mix(dark, lit, l) * mix(vec3(1.), edge, e * .55);
+}
+vec3 ink(vec3 c, vec3 w) { return mix(c * .10, vec3(.020, .012, .016), .55) * (uAmbSky + uAmbGround * .5 + uLightCol * .22); }
 vec3 rimLight(vec3 n, vec3 V, float sh, float k) { float f = pow(1. - sat(dot(n, V)), 3.), b = sat(dot(-V, uLightDir) * .6 + .4); return (uLightCol * sh * b * b * 1.15 + uAmbSky * .22) * f * k; }
 
+#define GRASS_ROOT vec3(.62, .62, .52)
 // One palette for blades and for the ground beneath, so distance never changes the field's colour.
 // Low light drains colour, as eyes do at dusk.
 vec3 duskTone(vec3 c) { float d = 1. - smoothstep(.10, .42, uSunDir.y); return mix(c, vec3(dot(c, vec3(.3, .6, .1))) * vec3(.95, 1., 1.05), .26 * d); }
 void grassPalette(vec2 p, float tall, out vec3 root, out vec3 tip, out float dry) {
   float a = textureLod(uNoise, p / 370., 0.).r, b = textureLod(uNoise, p / 96. + .43, 0.).r, f = textureLod(uNoise, p / 31. + .17, 0.).a;
-  dry = sat(smoothstep(.35, .85, textureLod(uLand, worldUV(p), 0.).g * .62 + b * .38) * .75 + tall * .18 + (f - .5) * .35);
-  vec3 deep = vec3(.050, .118, .036), leaf = vec3(.094, .172, .040), fresh = vec3(.158, .222, .050), hay = vec3(.300, .255, .118);
-  tip = mix(deep, leaf, smoothstep(.22, .5, a + (f - .5) * .3)); tip = mix(tip, fresh, smoothstep(.48, .75, a) * .8); tip = mix(tip, hay, dry * .62);
+  dry = sat(smoothstep(.32, .74, textureLod(uLand, worldUV(p), 0.).g * .35 + b * .65) * .85 + tall * .16 + (f - .5) * .55);
+  vec3 deep = vec3(.082, .118, .044), leaf = vec3(.128, .158, .054), fresh = vec3(.190, .206, .070), hay = vec3(.345, .278, .126);
+  tip = mix(deep, leaf, smoothstep(.22, .5, a + (f - .5) * .3)); tip = mix(tip, fresh, smoothstep(.48, .75, a) * .8); tip = mix(tip, hay, dry * .76);
   vec4 ld = textureLod(uLand, worldUV(p), 0.); // heath on the moor, moss and shade under trees, rushes in the fen
   vec3 heath = mix(vec3(.150, .128, .062), mix(vec3(.170, .082, .098), vec3(.120, .130, .052), smoothstep(.35, .65, b)), smoothstep(.38, .62, f * .5 + a * .5)); tip = mix(tip, heath, ld.b * .85); tip = mix(tip, vec3(.062, .098, .030), ld.a * .8);
-  root = tip * vec3(.34, .36, .34);
+  root = tip * GRASS_ROOT;
 }
 // The same, read from a map baked at start: rgb tip colour, a cover.
 vec4 meadowAt(vec2 p) { return textureLod(uMeadow, worldUV(p), 0.); }
@@ -127,7 +145,7 @@ float coverAt(vec2 p) {
   return smoothstep(.20 + .10 * dry, .36 + .10 * dry, n);
 }
 // Direct light reaching a point some way below the top of the sward: at a low sun only the tips are lit.
-float swardLight(float below) { return exp(-below * 1.15 / max(uLightDir.y, .16)); }
+float swardLight(float below) { return mix(.30, 1., exp(-below * .95 / max(uLightDir.y, .20))); }
 `.replaceAll('gl_FragCoord', 'FRAG_XY');
 
 // FRAG_XY only exists in fragment shaders.

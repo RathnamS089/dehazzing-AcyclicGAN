@@ -36,14 +36,14 @@ void main() {
   vec4 fine = texture(uNoise, p / 9.), mid = texture(uNoise, p / 41.);
   vec3 L = uLightDir, V = normalize(cameraPosition - vW);
 
-  vec4 md = texture(uMeadow, worldUV(p)); vec3 tip = duskTone(md.rgb * md.rgb), root = tip * vec3(.34, .36, .34);
+  vec4 md = texture(uMeadow, worldUV(p)); vec3 tip = duskTone(md.rgb * md.rgb), root = tip * GRASS_ROOT;
   float gust = gustNear(p) * min(uWind, 1.6), cover = md.a;
   vec3 grass = mix(root, tip, .58 + (fine.a - .5) * .25) * (.72 + .56 * texture(uNoise, p / 24.).a);
-  grass = mix(grass, duskTone(vec3(.215, .245, .150)), sat(gust * .62));
+  grass = mix(grass, duskTone(vec3(.330, .300, .165)), sat(gust * .50));
   // Close by, the floor under the blades: thatch, moss and crumbs of soil, darkest where the sward is thick.
   float t1 = texture(uNoise, vec2(p.x + p.y * .6, p.y - p.x * .5) / vec2(1.7, .55)).a, t2 = texture(uNoise, vec2(p.x - p.y * .8, p.y + p.x * .7) / vec2(.5, 1.5)).a, crumb = texture(uNoise, p / .83).a, th = max(t1, t2);
   vec3 litter = mix(vec3(.040, .031, .019), vec3(.150, .118, .066), smoothstep(.35, .9, th * .7 + crumb * .35)); litter = mix(litter, vec3(.045, .070, .020) * (.5 + crumb), smoothstep(.45, .7, fine.r) * .7);
-  litter = duskTone(litter) * mix(1.25, .42, cover * M.r);
+  litter = mix(duskTone(litter) * mix(1.25, .80, cover * M.r), mix(root, tip, .25 + .5 * th) * (.62 + .5 * crumb), sat(cover * 1.15) * M.r * .82); // turf shows between the blades, not bare earth
   grass = mix(grass * mix(.75, 1., cover), litter, smoothstep(62., 7., dist) * mix(1., .92, cover));
   // Chalk: horizontal beds, dark flint seams, weathered streaks.
   float y = vW.y + mid.r * 3.;

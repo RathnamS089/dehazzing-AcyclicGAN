@@ -65,15 +65,15 @@ export function createFolk(scene, speech, life) {
   function update(dt, player, camera, w, h) {
     const P = player.pos, t = U.uTime.value, night = U.uNight.value > 0.6;
     // One conversation at a time: the nearest person within reach, released a little further out.
-    let best = null, bd = 1e9; for (const o of talkers) { if (o.town && (o.inside || !o.seen)) continue; const d = o.pos.distanceTo(P) - (o.d.keeper ? 1.2 : 0) - (d2(o, P) && hooks.say?.(o.d) ? 1.5 : 0); if (d < (o === talking ? 6 : 4.4) && d < bd) { bd = d; best = o; } }
+    let best = null, bd = 1e9; for (const o of talkers) { if (o.town ? o.inside || !o.seen : o.away?.()) continue; const d = o.pos.distanceTo(P) - (o.d.keeper ? 1.2 : 0) - (d2(o, P) && hooks.say?.(o.d) ? 1.5 : 0); if (d < (o === talking ? 6 : 4.4) && d < bd) { bd = d; best = o; } }
     if (best !== talking) { if (best) { best.said = hooks.say?.(best.d) || (night && best.d.night ? best.d.night : best.d.lines[best.line++ % best.d.lines.length]); best.saidAt = t; speech.name.textContent = best.d.name; speech.role.textContent = best.d.role; speech.line.textContent = best.said; } talking = best; speech.box.classList.toggle('on', !!best); }
     // The two children take turns chasing each other.
     if (chasers.length === 2 && Math.floor(t / 9) % 3 !== 2) { const [a, b] = Math.floor(t / 9) % 2 ? chasers : [chasers[1], chasers[0]]; if (b !== talking && a !== talking && Math.hypot(b.pos.x - a.pos.x, b.pos.z - a.pos.z) > 1.6) { b.goal = [a.pos.x, a.pos.z]; } if (!a.goal) a.wait = Math.min(a.wait, 0.15); }
     for (const o of folk) {
       const far = o.pos.distanceTo(camera.position), on = far < 260; o.f.show(on || !o.f.group.visible ? on : false); const d = o.d, talk = o === talking;
-      if (talk) { o.goal = null; const a = angle(Math.atan2(P.x - o.pos.x, P.z - o.pos.z) - o.yaw); const fixed = d.sit || d.act === 'fish'; if (!fixed && Math.abs(a) > 0.15) o.yaw += a * Math.min(1, dt * 5); o.gaze = fixed ? a : 0; move(o, dt, 0); }
+      if (talk) { o.goal = null; const a = angle(Math.atan2(P.x - o.pos.x, P.z - o.pos.z) - o.yaw); const fixed = d.sit || d.act === 'fish' || (d.still && !d.turns); if (!fixed && Math.abs(a) > 0.15) o.yaw += a * Math.min(1, dt * 5); o.gaze = fixed ? a : 0; move(o, dt, 0); }
       else { o.gaze = 0; if (d.roam) wander(o, dt, d.walk || 1.25, d.roam, d.chase ? 0.6 : 6); else { o.yaw += angle(o.rest - o.yaw) * Math.min(1, dt * 2.5); move(o, dt, 0); } }
-      if (on) o.f.pose(dt, o.pos, o.yaw, { speed: o.speed, act: talk ? (t - o.saidAt < 1.5 && !d.sit && !d.held ? 'wave' : d.act === 'lantern' || d.act === 'fish' || d.act === 'pole' ? d.act : null) : o.speed < 0.25 || d.act === 'lantern' ? d.act : null, talking: talk, sit: d.sit, gaze: o.gaze });
+      if (on) o.f.pose(dt, o.pos, o.yaw, { speed: o.speed, act: talk ? (t - o.saidAt < 1.5 && !d.sit && !d.held && !d.grave ? 'wave' : d.grave || d.act === 'lantern' || d.act === 'fish' || d.act === 'pole' ? d.act : null) : o.speed < 0.25 || d.act === 'lantern' ? d.act : null, talking: talk, sit: d.sit, gaze: o.gaze });
     }
     for (const o of beasts) {
       const near = Math.hypot(o.pos.x - P.x, o.pos.z - P.z), far = o.pos.distanceTo(camera.position); o.root.visible = far < 300;
@@ -92,5 +92,7 @@ export function createFolk(scene, speech, life) {
 
     if (talking) { v.copy(talking.pos); v.y += talking.f.height * (talking.d.sit ? 0.8 : 1) + 0.42; v.project(camera); const bw = speech.box.offsetWidth / 2 + 12, on = v.z < 1; speech.box.style.visibility = on ? '' : 'hidden'; speech.box.style.left = `${Math.max(bw, Math.min(w - bw, (v.x * 0.5 + 0.5) * w))}px`; speech.box.style.top = `${Math.max(speech.box.offsetHeight + 12, Math.min(h - 60, (0.5 - v.y * 0.5) * h))}px`; }
   }
-  return { folk, beasts, birds, update, hooks, get talking() { return talking; } };
+  // Someone who turns up after the rest.
+  const join = (d, make) => { const [x, z] = settle(...d.at, 0.7), o = { ...mob(x, z, d.facing), d, f: make(d), rest: d.facing, radius: 0.95, line: 0, near: false, kind: 'folk' }; folk.push(o); talkers.push(o); all.push(o); return o; };
+  return { folk, talkers, all, beasts, birds, update, hooks, join, get talking() { return talking; } };
 }

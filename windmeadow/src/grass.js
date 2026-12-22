@@ -3,9 +3,10 @@
 // prefix of the same list, and plants shrink away by rank with distance, so levels blend without pops.
 import * as THREE from 'three';
 import { material } from './shared.js';
+import { createTufts } from './tufts.js';
 import { TILE, TILES, SIZE, tileGrass, tileY, rng, noiseAt, maskAt } from './world.js';
 
-const PER_TILE = 9600;       // blades per tile at density 1 beside the camera (150 per square metre)
+const PER_TILE = 7800;       // blades per tile at density 1 beside the camera (120 per square metre)
 export const MAX_DENSITY = 1.6;
 const FULL = 8, RANGE = 280, POW = 1.42;
 const density = (d) => Math.min(1, (FULL / Math.max(d, 0.01)) ** POW);
@@ -40,10 +41,10 @@ float lie(vec4 tr, float rnd, inout vec2 a, inout vec2 b, inout float L) {
   a = mix(a, tr.xy * mix(.95, 1.42, down) + a * .12, k); b *= 1. - k; L *= 1. - .22 * down; return k;
 }
 vec3 leafLight(vec3 c, vec3 n, vec3 T, vec3 V, float t, vec3 sun, vec3 amb, float sheen) {
-  float nl = dot(n, uLightDir), dif = sat(nl) * .78 + .10, thru = sat(-nl) * .55 + pow(sat(dot(-V, uLightDir)), 3.) * (.25 + .95 * t);
+  float nl = dot(n, uLightDir), dif = sat(nl * .62 + .38) * .84, thru = sat(-nl) * .30 + pow(sat(dot(-V, uLightDir)), 3.) * (.30 + 1.05 * t);
   float th = dot(T, normalize(uLightDir + V)), sp = pow(max(1. - th * th, 0.), 44.) * sat(nl * 2. + .5) * sheen;
   float edge = pow(sat(dot(-V, uLightDir) * .55 + .45), 3.) * smoothstep(.55, 1., t) * .16; // the last inch catches the light
-  return c * (sun * (dif + thru * vec3(1.35, 1.18, .42)) + amb) + sun * (sp * vec3(.85, .95, .80) + edge * vec3(1., .92, .62));
+  return c * (sun * (dif + thru * vec3(1.35, 1.18, .42)) + amb) + sun * (sp * vec3(1., .93, .72) + edge * vec3(1.15, .94, .55));
 }
 `;
 
@@ -74,13 +75,13 @@ void main() {
   if (alive <= .01) { gl_Position = vec4(2., 2., 2., 1.); return; }
 
   // Kinds: short undergrowth, fine blades, broad drooping blades, dry straw.
-  vec3 tip = duskTone(md.rgb * md.rgb), base = tip * vec3(.34, .36, .34); float dry = sat(md.r * 2.4 - md.g * .75 - .55); // straw-coloured ground grows more straw
-  float k = h2.x, under = step(k, .40), broad = step(.80, k) * step(k, .93), straw = step(.93 - dry * .16, k) * (1. - broad);
-  vec4 clump = textureLod(uNoise, xz / 17., 0.);
-  float top = mix(.26, .90, M.a) * (.60 + .75 * clump.a) * (.45 + .55 * M.r) * mix(.45, 1., cover);
-  float L = top * (.62 + .62 * h.z) * mix(1., mix(.28, .55, h2.y), under) * mix(1., 1.18, straw) * (.75 + .5 * cl) * alive;
+  vec3 tip = duskTone(md.rgb * md.rgb), base = tip * GRASS_ROOT; float dry = sat(md.r * 2.4 - md.g * .75 - .55); // straw-coloured ground grows more straw
+  float k = h2.x, under = step(k, .36), broad = step(.80, k) * step(k, .93), straw = step(.90 - dry * .20, k) * (1. - broad);
+  vec4 clump = textureLod(uNoise, xz / 17., 0.); float tuft = smoothstep(.36, .66, textureLod(uNoise, xz / 7.3 + .31, 0.).a * .7 + clump.a * .3);
+  float top = mix(.30, .92, M.a) * (.62 + .60 * clump.a) * mix(.62, 1.30, tuft) * (.45 + .55 * M.r) * mix(.45, 1., cover);
+  float L = top * (.62 + .62 * h.z) * mix(1., mix(.36, .72, h2.y), under) * mix(1., 1.34, straw) * (.75 + .5 * cl) * alive;
   float ang = h.w * 6.2832; vec2 face = vec2(cos(ang), sin(ang));
-  vec2 a = face * (.10 + .30 * h.x) + off * .95 + (clump.rg - .5) * .5, b = face * (.15 + .55 * h2.y * h2.y + broad * .75) * (1. - .6 * straw);
+  vec2 a = face * (.10 + .30 * h.x) + off * .95 + (clump.rg - .5) * .5, b = face * (.28 + .75 * h2.y * h2.y + broad * .70) * (1. - .45 * straw);
   float gust; windOn(xz, mix(.62, 1.18, h2.z) * mix(1., .6, under) * mix(1., .72, straw), h.y, a, b, gust);
   float flat_ = dist < 90. ? lie(trampleAt(xz), h2.w, a, b, L) : 0.;
   vec3 T, P = root + stemAt(a, b, L, t, T);
@@ -88,7 +89,7 @@ void main() {
   // Width: tapered, wider with distance to hold coverage, and never quite edge-on to the viewer.
   vec3 V = normalize(cameraPosition - P); vec2 sd = vec2(-face.y, face.x), scr = normalize(vec2(-V.z, V.x));
   sd = normalize(mix(sd, scr * (dot(sd, scr) < 0. ? -1. : 1.), .22 + .6 * smoothstep(14., 60., dist)));
-  float w = .0088 * (.7 + .7 * h.x) * (1. + broad * .75 - straw * .42) * pow(1. / D, .80) * (.45 + .55 * alive) / sqrt(clamp(uDensity, .4, 1.6));
+  float w = .0094 * (.7 + .7 * h.x) * (1. + broad * .55 - straw * .50) * pow(1. / D, .80) * (.45 + .55 * alive) / sqrt(clamp(uDensity, .4, 1.6));
   vec3 S = normalize(vec3(sd.x, 0., sd.y) - T * dot(vec3(sd.x, 0., sd.y), T));
   P += S * side * w * (1. - pow(t, 2.2)) * (.72 + .75 * t * (1. - t) * 2.);
   gl_Position = projectionMatrix * viewMatrix * vec4(P, 1.);
@@ -96,18 +97,18 @@ void main() {
   vec3 gn = vec3(H.y, sqrt(max(0., 1. - dot(H.yz, H.yz))), H.z), n = cross(S, T); float flip = dot(n, V) < 0. ? -1. : 1.; n *= flip;
   float far = smoothstep(9., 75., dist);
   // Colour: pale sheath, green body, tips that yellow or brown; straw and undergrowth differ.
-  vec3 c = mix(base, tip, smoothstep(-.1, .75, t)); c *= mix(.72, 1.28, h.z) * mix(vec3(1.), vec3(1.10, 1., .82), h2.w);
-  c = mix(c, duskTone(vec3(.36, .29, .15)) * (.75 + .4 * h.y), max(straw * .85, smoothstep(.62, 1., t) * step(.72 - dry * .35, h2.y) * .75));
-  c = mix(c, c * vec3(.72, .86, .8), under * .6); c *= mix(.35, 1., smoothstep(0., .22, t + under * .05 + smoothstep(8., 34., dist)));
-  float g = smoothstep(.34, 1.0, gust); c = mix(c, duskTone(vec3(.215, .245, .150)), g * t * mix(.80, .62, far) * mix(.4, 1., h2.z)); // pale undersides turned up by a gust
+  vec3 c = mix(base, tip, smoothstep(-.1, .75, t)); c *= mix(.86, 1.16, h.z) * mix(vec3(.96, 1., .96), vec3(1.10, 1., .84), h2.w); c = mix(c, c * vec3(1.34, 1.20, .92), t * t * .7);
+  c = mix(c, duskTone(vec3(.440, .350, .180)) * (.78 + .4 * h.y), max(straw * .85, smoothstep(.62, 1., t) * step(.72 - dry * .35, h2.y) * .75));
+  c = mix(c, c * vec3(.86, .94, .86), under * .6); c *= mix(.52, 1., smoothstep(0., .22, t + under * .05 + smoothstep(8., 34., dist)));
+  float g = smoothstep(.34, 1.0, gust); c = mix(c, duskTone(vec3(.350, .315, .175)), g * t * mix(.62, .50, far) * mix(.4, 1., h2.z)); // pale undersides turned up by a gust
   float below = max(0., top * 1.02 - (P.y - root.y)) * (1. - .75 * flat_) * mix(1., .22, smoothstep(8., 42., dist));
-  float ao = mix(.12, 1., pow(sat((P.y - root.y) / max(top, .05) + .04), .75)); ao = mix(ao, 1., smoothstep(8., 45., dist) * .6 + flat_ * .3);
+  float ao = mix(.30, 1., pow(sat((P.y - root.y) / max(top, .05) + .04), .75)); ao = mix(ao, 1., smoothstep(8., 45., dist) * .6 + flat_ * .3);
   vec3 sun = uLightCol * (shadowAt(P + vec3(0., .06, 0.)) * airAt(root).x * swardLight(below)), amb = mix(uAmbGround * .8, uAmbSky, .25 + .75 * t) * ao * H.a;
   vec4 hz = airOf(P);
 #ifdef NEAR
-  vC = c; vN = normalize(mix(n, gn, .30 + .3 * far)); vT = T; vX = S * side; vSun = sun; vAmb = amb; vV = V; vP = vec3(t, broad, .10 + .16 * h.x); vHz = hz;
+  vC = c; vN = normalize(mix(n, gn, .62 + .2 * far)); vT = T; vX = S * side; vSun = sun; vAmb = amb; vV = V; vP = vec3(t, broad, .10 + .16 * h.x); vHz = hz;
 #else
-  n = normalize(mix(n, gn, .30 + .55 * far));
+  n = normalize(mix(n, gn, .62 + .30 * far));
   vCol = mix(leafLight(c, n, T, V, t, sun, amb, .13 * t * (1. - far)), hz.rgb, hz.a);
 #endif
 }`;
@@ -117,8 +118,8 @@ varying vec3 vC, vN, vT, vSun, vAmb, vP, vX, vV; varying vec4 vHz;
 ${BEND}
 void main() {
   // A folded blade: each half tilts away from a darker midrib.
-  float s = length(vX), rib = smoothstep(.30, .0, s); vec3 T = normalize(vT), n = normalize(vN + vX * .75 * (1. + vP.y * .5)), V = normalize(vV);
-  vec3 c = vC * (1. - rib * .20 * (.4 + vP.y)) * (.93 + .14 * s);
+  float s = length(vX), rib = smoothstep(.30, .0, s); vec3 T = normalize(vT), n = normalize(vN + vX * .34 * (1. + vP.y * .5)), V = normalize(vV);
+  vec3 c = vC * (1. - rib * .10 * (.4 + vP.y)) * (.93 + .14 * s);
   gl_FragColor = vec4(finish(mix(leafLight(c, n, T, V, vP.x, vSun, vAmb, vP.z * (.3 + vP.x)), vHz.rgb, vHz.a)), 1.);
 }
 #else
@@ -194,9 +195,9 @@ const button = (add, r, y, t, slot, n = 5) => { for (let k = 0; k < n; k++) { co
 const sliver = (add, t, a, out, up, w, slot, shade, drop = 0) => { const c = Math.cos(a), s = Math.sin(a); add([[-s * w, 0, c * w], [s * w, 0, -c * w], [c * out, up - drop, s * out]], t, slot, 1, shade); };
 const KINDS = [
   // 0 open panicle: a loose, trembling seed head
-  { n: 190, stem: 3, len: 0.52, size: 0.075, soft: 1.15, reach: [22, 135], pal: ['#7d7a45', '#a58a5e', '#c2a678', '#8d6a5c'], make: (add, d) => { const m = d ? 13 : 3; for (let k = 0; k < m; k++) { const q = k / m; sliver(add, 0.70 + 0.30 * q, k * 2.4, (1 - q * 0.75) * 0.85, 0.75, (d ? 0.10 : 0.2) * (1.1 - q * 0.5), 1 + (k % 3), 0.85 + 0.3 * q); } } },
+  { n: 300, stem: 3, len: 0.60, size: 0.085, soft: 1.25, reach: [30, 165], pal: ['#a39255', '#c9ab6c', '#e0c88e', '#b58f62'], make: (add, d) => { const m = d ? 13 : 3; for (let k = 0; k < m; k++) { const q = k / m; sliver(add, 0.70 + 0.30 * q, k * 2.4, (1 - q * 0.75) * 0.85, 0.75, (d ? 0.10 : 0.2) * (1.1 - q * 0.5), 1 + (k % 3), 0.85 + 0.3 * q); } } },
   // 1 foxtail: a dense bristled ear
-  { n: 90, stem: 3, len: 0.42, size: 0.042, soft: 0.95, reach: [20, 110], pal: ['#6f7a3d', '#b9a878', '#cdbf95', '#a58d62'], make: (add, d) => { const m = d ? 16 : 3; for (let k = 0; k < m; k++) { const q = k / m; sliver(add, 0.80 + 0.19 * q, k * 2.4, 0.55 * Math.sin((q * 0.8 + 0.2) * 3.0) + 0.1, 0.9, d ? 0.2 : 0.42, 1 + (k % 3), 0.8 + 0.35 * q); } } },
+  { n: 150, stem: 3, len: 0.52, size: 0.046, soft: 1.05, reach: [26, 140], pal: ['#99904f', '#d0b77c', '#e4d3a0', '#bf9f68'], make: (add, d) => { const m = d ? 16 : 3; for (let k = 0; k < m; k++) { const q = k / m; sliver(add, 0.80 + 0.19 * q, k * 2.4, 0.55 * Math.sin((q * 0.8 + 0.2) * 3.0) + 0.1, 0.9, d ? 0.2 : 0.42, 1 + (k % 3), 0.8 + 0.35 * q); } } },
   // 2 clover: three leaflets with a pale chevron, close to the ground
   { n: 420, stem: 1, len: 0.1, size: 0.030, soft: 0.25, reach: [10, 34], pal: ['#5b7a3a', '#4f7f3a', '#7da05a', '#d9cfc6'], make: (add, d, i) => { if (i % 9 === 0) { for (let k = 0; k < (d ? 9 : 4); k++) sliver(add, 1, k * 2.4, 0.42, 0.55, 0.16, 3, 0.9 + (k % 2) * 0.15); return; } for (let k = 0; k < 3; k++) { const a = k / 3 * tau + 0.3, p = (u, w, y) => [Math.cos(a) * u - Math.sin(a) * w, y, Math.sin(a) * u + Math.cos(a) * w]; add([p(0, 0, 0), p(0.62, -0.42, 0.12), p(1, 0, 0.04)], 1, 1, 0.7, 0.92); add([p(0, 0, 0), p(1, 0, 0.04), p(0.62, 0.42, 0.12)], 1, 1, 0.7, 1.05); if (d) add([p(0.36, -0.22, 0.09), p(0.66, 0, 0.055), p(0.36, 0.22, 0.09)], 1, 2, 0.7, 1); } } },
   // 3 moon-daisy  4 coral bell  5 blue sage  6 cream umbel  7 buttercup
@@ -232,7 +233,7 @@ function kindsAt(t, x, z) {
 export function createGrass() {
   const group = new THREE.Group(), side = THREE.DoubleSide;
   const near = material(bladeV, bladeF, { side, defines: { NEAR: 1 } }), mat = material(bladeV, bladeF, { side });
-  const caps = [40, 160, 200, 420, 900, 1600];
+  const caps = [40, 150, 190, 400, 800, 1300];
   const levels = LEVELS.map((l, i) => {
     const m = new THREE.Mesh(bladeGeometry(Math.ceil(PER_TILE * MAX_DENSITY * density(l.from - 1)), l.seg, caps[i], i < 2), i < 1 ? near : mat);
     m.frustumCulled = false; m.renderOrder = 0; group.add(m); return { ...l, m, cap: caps[i], n: 0 };
@@ -240,11 +241,12 @@ export function createGrass() {
   const plants = KINDS.flatMap((K, kind) => {
     const pal = Array.from({ length: 6 }, (_, i) => new THREE.Color(K.pal[Math.min(i, K.pal.length - 1)])), uniforms = { uPal: { value: pal }, uKind: { value: new THREE.Vector4(K.len, K.size, K.soft, kind) }, uReach: { value: new THREE.Vector2(...K.reach) } }, m = material(plantV, flat, { side, uniforms });
     const split = Math.min(26, K.reach[1]); // detailed heads close by, simple ones beyond
-    return [[1, 0, split, 90, 1], [0, split, K.reach[1], 620, Math.min(1, (K.reach[0] / split) ** 1.15 + 0.12)]].filter((q) => q[2] > q[1]).map(([d, from, to, cap, part]) => { const o = new THREE.Mesh(plantGeometry(K, d, Math.ceil(K.n * part), cap, kind), m); o.frustumCulled = false; group.add(o); return { m: o, cap, from, to, n: 0, bit: 1 << kind }; });
+    return [[1, 0, split, 90, 1], [0, split, K.reach[1], 620, 0.55 * Math.min(1, (K.reach[0] / split) ** 1.15 + 0.12)]].filter((q) => q[2] > q[1]).map(([d, from, to, cap, part]) => { const o = new THREE.Mesh(plantGeometry(K, d, Math.ceil(K.n * part), cap, kind), m); o.frustumCulled = false; group.add(o); return { m: o, cap, from, to, n: 0, bit: 1 << kind }; });
   });
+  const tufts = createTufts(BEND); for (const f of tufts) { group.add(f.m); plants.push(f); }
   const box = new THREE.Box3(), half = SIZE / 2, stats = { blades: 0 };
 
-  const setDensity = (d) => { for (const l of levels) { const { count, ipb, quarter } = l.m.geometry.userData; l.m.geometry.setDrawRange(0, Math.min(count, Math.ceil(PER_TILE * d * density(l.from - 1) / (quarter ? 4 : 1))) * ipb); } };
+  const setDensity = (d) => { for (const f of tufts) { const { each, count } = f.m.geometry.userData; f.m.geometry.setDrawRange(0, Math.ceil(count * Math.min(1, d)) * each); } for (const l of levels) { const { count, ipb, quarter } = l.m.geometry.userData; l.m.geometry.setDrawRange(0, Math.min(count, Math.ceil(PER_TILE * d * density(l.from - 1) / (quarter ? 4 : 1))) * ipb); } };
   const update = (cam, frustum) => {
     for (const l of levels) l.n = 0; for (const f of plants) f.n = 0;
     const ci = Math.floor((cam.x + half) / TILE), cj = Math.floor((cam.z + half) / TILE), R = Math.ceil(RANGE / TILE);
@@ -263,7 +265,7 @@ export function createGrass() {
         while (k < levels.length && levels[k].n >= levels[k].cap) k++; if (k === levels.length) continue;
         const l = levels[k]; l.m.geometry.attributes.aTile.setXY(l.n++, x, z);
       }
-      if (d < 150) { const has = kindsAt(t, x, z); for (const f of plants) if (has & f.bit && d >= f.from && d < f.to && f.n < f.cap) f.m.geometry.attributes.aTile.setXY(f.n++, x, z); }
+      if (d < 165) { const has = kindsAt(t, x, z); for (const f of plants) if (has & f.bit && d >= f.from && d < f.to && f.n < f.cap) f.m.geometry.attributes.aTile.setXY(f.n++, x, z); }
     }
     stats.blades = 0;
     for (const l of [...levels, ...plants]) {

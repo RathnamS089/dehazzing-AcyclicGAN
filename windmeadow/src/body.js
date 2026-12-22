@@ -4,11 +4,11 @@ import * as THREE from 'three';
 import { material, U } from './shared.js';
 import { castsShadow } from './props.js';
 
-export const FAB = { wool: 0, linen: 1, leather: 2, mail: 3, plate: 4, skin: 5, hair: 6, eye: 7, fleece: 8, wood: 9, lamp: 10, horn: 11, brocade: 12, etched: 13, band: 14, gem: 15, stars: 16 };
+export const FAB = { wool: 0, linen: 1, leather: 2, mail: 3, plate: 4, skin: 5, hair: 6, eye: 7, fleece: 8, wood: 9, lamp: 10, horn: 11, brocade: 12, etched: 13, band: 14, gem: 15, stars: 16, drawneye: 17, stroke: 18 };
 
 const V = /* glsl */`
 #include <skinning_pars_vertex>
-attribute vec3 aColor; attribute vec2 aFab; // x fabric, y how freely the wind ripples it
+attribute vec3 aColor; attribute float aOcc; varying float vOcc; attribute vec2 aFab; // x fabric, y how freely the wind ripples it
 varying vec3 vW, vN, vC; varying vec2 vUv; flat varying float vF; varying float vThin;
 void main() {
   vec3 transformed = position, objectNormal = normal;
@@ -20,13 +20,21 @@ void main() {
   vec4 w = modelMatrix * vec4(transformed, 1.); vec3 n = normalize(mat3(modelMatrix) * objectNormal);
   float s = aFab.y; vThin = smoothstep(0., .3, s);
   if (s > 0.) { float g = (.25 + gustNear(w.xz)) * uWind; w.xyz += n * (sin(uTime * 6.1 + uv.x * 17. + uv.y * 9.) + .6 * sin(uTime * 9.7 - uv.x * 11. + uv.y * 21.)) * .011 * s * min(g, 1.6); }
-  vW = w.xyz; vN = n; vC = aColor; vUv = uv; vF = aFab.x;
+  vW = w.xyz; vN = n; vC = aColor; vUv = uv; vF = aFab.x; vOcc = aOcc;
+  #ifdef INK
+  float far = distance(w.xyz, cameraPosition); w.xyz += vN * clamp(far * .0021, .0011, .03) * smoothstep(90., 40., far);
+  #endif
   gl_Position = projectionMatrix * viewMatrix * w;
+  #ifdef INK
+  if (vF > 16.5 || abs(vF - 7.) < .5) gl_Position = vec4(2., 2., 2., 1.);
+  #endif
 }`;
 const F = /* glsl */`
-varying vec3 vW, vN, vC; varying vec2 vUv; flat varying float vF; varying float vThin; uniform float uFlash;
+varying vec3 vW, vN, vC; varying vec2 vUv; flat varying float vF; varying float vThin; varying float vOcc; uniform float uFlash;
 #ifdef DEPTH
 void main() { gl_FragColor = vec4(1.); }
+#elif defined(INK)
+void main() { gl_FragColor = vec4(finish(haze(ink(vC, vW), vW)), 1.); }
 #else
 vec3 bump(vec3 n, float h, float k) { // normal from a height drawn in screen space
   vec3 dx = dFdx(vW), dy = dFdy(vW), r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1); det *= float(gl_FrontFacing) * 2. - 1.;
@@ -35,7 +43,18 @@ vec3 bump(vec3 n, float h, float k) { // normal from a height drawn in screen sp
 float vn(vec2 p) { return textureLod(uNoise, p, 0.).a; }
 void main() {
   int f = int(vF + .5); vec3 c = vC, n = normalize(vN), V = normalize(cameraPosition - vW), L = uLightDir; if (!gl_FrontFacing) n = -n;
-  vec2 uv = vUv; float px = max(length(dFdx(uv)), length(dFdy(uv))), fine = smoothstep(.0035, .0012, px), mid = smoothstep(.02, .006, px);
+  if (f == 17) { // a drawn eye: uv runs -1 to 1, outward positive; the right eye sits ten further along
+    vec2 p = vUv; float sd = p.x > 5. ? 1. : -1.; if (sd > 0.) p.x -= 10.; float aa = fwidth(p.y) * .9, bx = fwidth(p.x);
+    float yu = .44 + .13 * p.x - .70 * pow(abs(p.x + .04) / .92, 2.6), yl = -.70 + .10 * p.x + .62 * pow(abs(p.x) / .92, 2.4), th = mix(.05, .24, smoothstep(-.9, .75, p.x));
+    float open = smoothstep(-aa, aa, yu - p.y) * smoothstep(-aa, aa, p.y - yl), side = smoothstep(.99, .93, abs(p.x));
+    float lash = smoothstep(-aa, aa, p.y - yu + .05) * smoothstep(aa, -aa, p.y - yu - th) * side, low = smoothstep(.045 + aa, .045 - aa, abs(p.y - yl)) * smoothstep(-.1, .55, p.x) * side * .75, fold = smoothstep(.028 + aa, .028 - aa, abs(p.y - yu - th - .13)) * smoothstep(.72, .45, abs(p.x)) * .45;
+    vec2 q = (p - vec2(-.05, -.02)) / vec2(.56, .76); float r = length(q), ir = smoothstep(1. + bx, 1. - bx, r), rimd = smoothstep(.76, .92, r), pu = smoothstep(.42, .36, length((q - vec2(0., .05)) * vec2(1., .82)));
+    vec3 white = vec3(.86, .84, .86) * mix(.66, 1., smoothstep(yu - .10, yu - .34, p.y)), iris = mix(vC * .42, vC * 1.35 + .10, smoothstep(.45, -.75, q.y)); iris = mix(iris, vC * .22, max(rimd * .85, pu));
+    vec3 e = mix(white, iris, ir); vec2 hp = vec2(-sd * .20 - .05, .20), hq = vec2(sd * .17 - .05, -.40); e = mix(e, vec3(1.25), smoothstep(.155, .125, length((p - hp) * vec2(1., .8)))); e = mix(e, vec3(.95), smoothstep(.085, .06, length(p - hq)) * .8);
+    vec3 lc = vec3(.050, .030, .036); e = mix(e, lc, max(lash, low)); float a = max(max(open, lash), max(low, fold)); if (open < .5 && lash < .5) e = mix(vec3(.30, .13, .11), lc, low);
+    if (a < .02) discard; float s0 = smoothstep(.3, .62, shadowAt(vW + n * .02)); gl_FragColor = vec4(finish(haze(e * (mix(uAmbGround, uAmbSky, .7) + uLightCol * cloudShade(vW) * mix(.18, .60, s0)), vW)), a); return; }
+  if (f == 18) { float w = fwidth(vUv.y), k = (1. - vUv.x * vUv.x) * .92, a = smoothstep(k + w, k - w, abs(vUv.y)); if (a < .02) discard; gl_FragColor = vec4(finish(haze(vC * (uAmbSky + uLightCol * .38), vW)), a); return; }
+  vec3 n0 = n; vec2 uv = vUv; float px = max(length(dFdx(uv)), length(dFdy(uv))), fine = smoothstep(.0035, .0012, px), mid = smoothstep(.02, .006, px);
   float big = vn(uv * .55) * .6 + vn(uv * 1.7 + .3) * .4, gl = 0., pw = 20., rim = .10, sss = 0., metal = 0.;
   if (f == 0) { float tw = sin((uv.x + uv.y) * 1250.) * .5 + .5, fz = vn(uv * 9.); c *= .82 + .25 * big + (.09 * (tw - .5) + .16 * (fz - .5)) * fine; n = bump(n, (tw * .00022 + fz * .0006) * fine + big * .0022 * mid, 1.); rim = .26; }
   else if (f == 1) { float wv = sin(uv.x * 1900.) * sin(uv.y * 1900.); c *= .70 + .18 * big + wv * .03 * fine; n = bump(n, wv * .00008 * fine + vn(uv * .8) * .0045 * mid, 1.); rim = .12; }
@@ -56,9 +75,10 @@ void main() {
   else if (f == 14) { // embroidered band: lozenges, pearls and corded edges
     vec2 q = vec2(uv.x / .030, uv.y / .030), e = fract(q) - .5; float dm = abs(e.x) + abs(e.y), lz = smoothstep(.06, .02, abs(dm - .40)), pl = smoothstep(.15, .11, length(e)), cr = smoothstep(.10, .06, length(abs(e) - .5)), cd = .5 + .5 * sin((uv.x + uv.y) * 1500.); vec3 alt = mod(floor(q.x) + floor(q.y), 2.) < .5 ? vec3(.32, .035, .05) : vec3(.03, .12, .20); vec3 gd = c * (.72 + .35 * cd * fine + .2 * big); vec3 inn = mix(gd * .55, alt, smoothstep(.36, .32, dm) * .8); c = mix(gd * .8, inn, mid * smoothstep(.44, .40, dm)); c = mix(c, vec3(.74, .69, .60), max(pl, cr) * mid); n = bump(n, (lz * .0010 + max(pl, cr) * .0018) * mid, 1.); gl = .55; pw = 34.; metal = .5 * (1. - max(pl, cr) * mid); rim = .12; }
   else if (f == 11) { c *= .7 + .5 * vn(vec2(uv.x * 1.2, uv.y * 7.)); gl = .3; pw = 40.; }
-  float lm = dot(c, vec3(.3, .6, .1)); if (f < 3 || f == 8) c = mix(vec3(lm) * vec3(1.05, 1., .9), c, .70) * mix(.92, .74, smoothstep(.1, .6, lm)); // plant dyes, not paint
-  if (f == 5) c *= mix(1., .70, smoothstep(.12, .55, lm)); if (f == 6) c *= mix(1., .68, smoothstep(.2, .7, lm));
-  n = normalize(n); float sh = shadowAt(vW + n * .02) * cloudShade(vW), nl = dot(n, L), nv = sat(dot(n, V)); vec3 H = normalize(L + V);
+  { float pat = f == 3 || f >= 12 ? .80 : f == 6 ? .30 : .26; c = mix(vC * (f == 0 || f == 1 || f == 2 ? .97 : 1.), c, pat); n = normalize(mix(n0, n, f == 3 || f >= 12 ? .5 : .22)); }
+  float lm = dot(c, vec3(.3, .6, .1)); if (false && f < 3 || f == 8) c = mix(vec3(lm) * vec3(1.05, 1., .9), c, .70) * mix(.92, .74, smoothstep(.1, .6, lm)); // plant dyes, not paint
+  c = pastel(c);
+  n = normalize(n); float thrown = mix(1., shadowAt(vW + n * .045), smoothstep(.15, .58, dot(n, L))), cloud = cloudShade(vW), sh = smoothstep(.30, .62, thrown) * cloud, nl = dot(n, L), nv = sat(dot(n, V)); vec3 H = normalize(L + V);
   if (f == 7) { // a wet eye: uv is the direction from its centre
     float r = length(uv), an = atan(uv.y, uv.x), ir = smoothstep(.62, .56, r), pu = smoothstep(.27, .22, r); vec3 white = vec3(.50, .47, .43) * (1. - .35 * smoothstep(.55, 1., abs(uv.x)));
     vec3 iris = vC * .62 * (.55 + .8 * vn(vec2(an * .7, r * .3))) * mix(1.35, .45, smoothstep(.25, .60, r)); c = mix(white, iris, ir); c = mix(c, vec3(.008), pu); c *= mix(.42, 1., smoothstep(.62, .10, uv.y)); // shadow of the lid
@@ -67,23 +87,28 @@ void main() {
   c *= 1. - .22 * uWet * sat(n.y + .3); gl = max(gl, uWet * .22 * step(vF, 2.5)); float d = band(sat(nl)); vec3 dif = vec3(d);
   if (sss > 0.) { vec3 k = vec3(.34, .23, .18); dif = sat((vec3(nl) + k) / (1. + k)); }
   else if (f == 0 || f == 8) dif = vec3(sat(nl * .82 + .18)); else if (f == 6) dif = vec3(sat(nl * .7 + .3));
-  dif += sat(-nl) * .42 * vThin;
-  float sp = pow(sat(dot(n, H)), pw) * gl;
-  if (f == 6) { vec2 u1 = dFdx(uv), u2 = dFdy(uv); vec3 T = normalize((dFdy(vW) * u1.x - dFdx(vW) * u2.x) * sign(u1.x * u2.y - u2.x * u1.y) + 1e-6); float th = dot(T, normalize(H + n * (vn(uv * vec2(9., 1.)) - .5) * .7)); sp = pow(max(0., 1. - th * th), 38.) * .30 * sat(nl + .4); }
-  vec3 R = reflect(-V, n), sky = skyGrad(normalize(vec3(R.x, abs(R.y) + .02, R.z))); sky = mix(sky, vec3(dot(sky, vec3(.3, .6, .1))), .75) * mix(.35, 1., sat(R.y + .6));
-  vec3 amb = mix(uAmbGround, uAmbSky, n.y * .5 + .5) * mix(.72, 1., sat(n.y + .7));
-  vec3 col = c * (1. - metal * .7) * (uLightCol * sh * dif + amb) + uLightCol * sh * sp * mix(vec3(1.), c * 2.2, metal) * (f == 6 ? c * 5. + .1 : vec3(1.));
-  col += sky * mix(vec3(.04), c * 1.2, metal) * (metal + gl * .25) * (metal > 0. ? .8 : pow(1. - nv, 4.)) ;
-  col += (uAmbSky * .7 + uLightCol * sh * sat(dot(-V, L) * .7 + .4) * .7) * pow(1. - nv, 3.2) * rim * (.35 + c) + rimLight(n, V, sh, .42) * (.2 + c);
+  // Highlights are shapes too: a glint on metal and leather, a ring of light round the hair.
+  float gh = pow(sat(dot(n, H)), pw * .6), sp = smoothstep(.50, .62, gh) * gl * step(0., nl);
+  if (f == 6) { vec3 up = normalize(vec3(0., 1., 0.) - n * n.y + 1e-4); float th = dot(up, H), wob = (vn(vec2(uv.x * 9., .3)) - .5) * .16; sp = smoothstep(.10, .05, abs(th - .02 + wob)) * smoothstep(.25, .55, dot(n, H)) * .8; }
+  vec3 edge = f == 5 ? vec3(1.22, .80, .70) : vec3(1.10, .97, .92), amb = mix(uAmbGround, uAmbSky, n.y * .5 + .5), col = cel(c, f == 5 ? normalize(n + L * .42) : normalize(n + (vec3(vn(uv * .7), vn(uv * .7 + .37), vn(uv * .7 + .71)) - .5) * .16), thrown, cloud, f == 5 ? .16 : .11, edge, vOcc);
+  vec3 R = reflect(-V, n), sky = skyGrad(normalize(vec3(R.x, abs(R.y) + .02, R.z)));
+  col += uLightCol * sat(-nl) * .16 * vThin * c * cloud; col += (uLightCol * sh * .75 + uAmbSky * .25) * sp * (f == 6 ? c * .9 + .05 : mix(vec3(.45), c * 1.8, metal));
+  if (metal > 0.) col = mix(col, col * mix(.62, 1.35, smoothstep(-.12, .12, R.y + .25 * sin(R.x * 5.))), metal);
+  col += (uLightCol * sh * .55 + uAmbSky * .35) * smoothstep(.62, .74, 1. - nv) * smoothstep(-.1, .5, dot(-V, L) + .35) * (.10 + c * .55) * .55;
   if (f == 15) { float fac = pow(sat(dot(n, V)), 2.); col = vC * (.30 + 1.1 * fac + .9 * uNight) * (.92 + .08 * sin(uTime * 2.3 + vW.x * 5.)) + vC * uAmbSky * .8 + (uLightCol * sh * pow(sat(dot(n, H)), 60.) * 1.3 + sky * pow(1. - nv, 3.) * .5); }
   if (f == 10) col = vec3(1.5, .92, .38) * (.35 + uNight * 1.6) * (.92 + .08 * sin(uTime * 9.) * sin(uTime * 5.3));
   col += vec3(.55, .16, .07) * uFlash * (.35 + .9 * pow(1. - abs(dot(normalize(vN), normalize(cameraPosition - vW))), 1.5));
   gl_FragColor = vec4(finish(haze(col, vW)), 1.);
 }
 #endif`;
+// The drawn line: the same body a little fatter, inside out, in dark ink of its own colour.
+const inkOf = (V, F, extra = {}) => material(V, F, { ...extra, defines: { INK: 1 }, side: THREE.BackSide }); let inkMat;
+export function outline(m, mat = (inkMat ??= inkOf(V, F, { uniforms: { uFlash: { value: 0 } } }))) {
+  const k = m.isSkinnedMesh ? new THREE.SkinnedMesh(m.geometry, mat) : new THREE.Mesh(m.geometry, mat); if (m.isSkinnedMesh) k.bind(m.skeleton, m.bindMatrix); k.frustumCulled = false; k.userData.ink = true; m.add(k); return m;
+}
 export function fabric() {
-  const uniforms = { uFlash: { value: 0 } }, o = { uniforms, side: THREE.DoubleSide }, m = material(V, F, o);
-  m.userData.depth = material(V, F, { ...o, defines: { DEPTH: 1 }, colorWrite: false }); return m;
+  const uniforms = { uFlash: { value: 0 } }, o = { uniforms, side: THREE.DoubleSide, alphaToCoverage: true }, m = material(V, F, o);
+  m.userData.depth = material(V, F, { ...o, alphaToCoverage: false, defines: { DEPTH: 1 }, colorWrite: false }); return m;
 }
 let shared; export const plainFabric = () => (shared ??= fabric());
 
@@ -154,11 +179,13 @@ export class Sculpt {
   lock(pts, width, w, { color = '#333', fab = 'hair', sway = 0, curl = 0.35, tip = 0.12, out = [0, 0, 1], seg = 3, sub = 3 } = {}) {
     const n = (pts.length - 1) * sub, S = []; let len = 0; for (let j = 0; j <= n; j++) { const k = Math.min(pts.length - 2, Math.floor(j / sub)), t = j / sub - k, g = (i) => pts[Math.max(0, Math.min(pts.length - 1, i))], p = [0, 1, 2].map((i) => cr(g(k - 1)[i], g(k)[i], g(k + 1)[i], g(k + 2)[i], t)); if (j) len += Math.hypot(...p.map((v, i) => v - S[j - 1].p[i])); S.push({ p, l: len }); }
     const O = new THREE.Vector3(...out), T = new THREE.Vector3(), X = new THREE.Vector3(), N = new THREE.Vector3();
-    return this.grid(seg, n, (i, j) => {
+    const hair = fab === 'hair', n0 = this.n.length, Nn = new THREE.Vector3(); this.grid(hair ? 6 : seg, n, (i, j) => {
       const t = j / n, A = S[Math.max(0, j - 1)].p, B = S[Math.min(n, j + 1)].p; T.set(B[0] - A[0], B[1] - A[1], B[2] - A[2]).normalize(); X.crossVectors(T, O).normalize(); N.crossVectors(X, T);
-      const e = (i / seg) * 2 - 1, k = width * (0.55 + 1.2 * t * (1 - t) + 0.45 * (1 - t)) * (1 - t ** 4 * (1 - tip)), h = -(e * e) * k * curl, c = typeof color === 'function' ? color(t) : shade(color, 0.82 + 0.4 * t * (1 - Math.abs(e) * 0.4));
+      const th = (i / 6) * Math.PI * 2, e = hair ? Math.cos(th) : (i / seg) * 2 - 1, k = width * (hair ? (0.80 + 0.9 * t * (1 - t)) * (1 - t ** 2.6 * (1 - tip * 0.3)) : (0.55 + 1.2 * t * (1 - t) + 0.45 * (1 - t)) * (1 - t ** 4 * (1 - tip))), h = -(e * e) * k * curl + (hair ? Math.sin(th) * k * 0.42 : 0), c = typeof color === 'function' ? color(t) : shade(color, 0.82 + 0.4 * t * (1 - Math.abs(e) * 0.4));
       return { p: [S[j].p[0] + X.x * e * k + N.x * h, S[j].p[1] + X.y * e * k + N.y * h, S[j].p[2] + X.z * e * k + N.z * h], c, w: typeof w === 'function' ? w(t) : w, u: [e * k + width * 3 * (pts[0][0] + 1), S[j].l], s: sway * t };
-    }, { fab, closed: false });
+    }, { fab, closed: hair, flip: hair });
+    if (hair) for (let q = n0; q < this.n.length; q += 3) { Nn.set(this.n[q], this.n[q + 1], this.n[q + 2]); if (Nn.dot(O) > -0.2) Nn.multiplyScalar(0.45).addScaledVector(O, 0.55 / O.length()).normalize(); this.n[q] = Nn.x; this.n[q + 1] = Nn.y; this.n[q + 2] = Nn.z; }
+    return this;
   }
   geometry() {
     const g = new THREE.BufferGeometry(), f = (a, n) => new THREE.Float32BufferAttribute(a, n);
@@ -173,8 +200,18 @@ export function skeleton(table) {
   for (const [name, parent, x, y, z, ry = 0] of table) { const b = new THREE.Bone(); at[name] = [x, y, z]; const q = parent ? at[parent] : [0, 0, 0]; b.position.set(x - q[0], y - q[1], z - q[2]); b.rotation.y = ry; if (parent) bones[parent].add(b); b.userData.rest = b.position.clone(); index[name] = list.length; list.push(b); bones[name] = b; }
   return { bones, list, index, at };
 }
+// How closed-in each point is: 0 in the open, towards 1 under a cape or in the crook of an arm. Found once, by feeling
+// outward from the surface through a coarse grid of everything the person wears.
+export function occlude(g) {
+  const P = g.attributes.position.array, N = g.attributes.normal.array, I = g.index.array, C = 0.024, n = P.length / 3, lo = [9, 9, 9], hi = [-9, -9, -9]; for (let i = 0; i < P.length; i++) { const k = i % 3; if (P[i] < lo[k]) lo[k] = P[i]; if (P[i] > hi[k]) hi[k] = P[i]; }
+  const D = lo.map((v, k) => Math.ceil((hi[k] - v) / C) + 3), grid = new Uint8Array(D[0] * D[1] * D[2]), at = (x, y, z) => { const a = ((x - lo[0]) / C + 1) | 0, b = ((y - lo[1]) / C + 1) | 0, c = ((z - lo[2]) / C + 1) | 0; return a < 0 || b < 0 || c < 0 || a >= D[0] || b >= D[1] || c >= D[2] ? -1 : (a * D[1] + b) * D[2] + c; };
+  for (let i = 0; i < P.length; i += 3) grid[at(P[i], P[i + 1], P[i + 2])] = 1; for (let i = 0; i < I.length; i += 3) { const a = I[i] * 3, b = I[i + 1] * 3, c = I[i + 2] * 3; grid[at((P[a] + P[b] + P[c]) / 3, (P[a + 1] + P[b + 1] + P[c + 1]) / 3, (P[a + 2] + P[b + 2] + P[c + 2]) / 3)] = 1; }
+  const dirs = Array.from({ length: 26 }, (_, i) => { const y = 1 - (i + 0.5) / 13, r = Math.sqrt(1 - y * y), a = i * 2.39996; return [Math.cos(a) * r, y, Math.sin(a) * r]; }), out = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const p = i * 3, nx = N[p], ny = N[p + 1], nz = N[p + 2]; let sum = 0, hit = 0; for (const d of dirs) { const w = d[0] * nx + d[1] * ny + d[2] * nz; if (w < 0.25) continue; sum += w; for (const r of [0.055, 0.08, 0.11, 0.15]) if (grid[at(P[p] + d[0] * r + nx * 0.02, P[p + 1] + d[1] * r + ny * 0.02, P[p + 2] + d[2] * r + nz * 0.02)] === 1) { hit += w * (1.15 - r * 4); break; } } out[i] = sum ? hit / sum : 0; }
+  g.setAttribute('aOcc', new THREE.BufferAttribute(out, 1)); return g;
+}
 export function skinned(sculpt, sk, mat = plainFabric()) {
-  const m = new THREE.SkinnedMesh(sculpt.geometry(), mat); m.add(sk.list[0]); m.updateMatrixWorld(true); m.bind(new THREE.Skeleton(sk.list), m.matrixWorld.clone()); m.frustumCulled = false; return castsShadow(m);
+  const m = new THREE.SkinnedMesh(occlude(sculpt.geometry()), mat); m.add(sk.list[0]); m.updateMatrixWorld(true); m.bind(new THREE.Skeleton(sk.list), m.matrixWorld.clone()); m.frustumCulled = false; return outline(castsShadow(m));
 }
 
 /* Cloth on a grid of points, pinned along the top, pushed by wind and kept outside the body.

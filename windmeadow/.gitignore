@@ -3,3 +3,8 @@ trailer/f/*
 trailer/p/*
 !trailer/*/.gitkeep
 trailer/out/
+# Characters that belong to somebody else: they stay on this machine.
+models/doom/
+models/wiz/
+models/witch/
+models/cat/
